@@ -309,7 +309,8 @@ cc_library(
 	],
 	hdrs = [
 		"ccv.h",
-		"ccv_internal.h"
+		"ccv_internal.h",
+		"ext_omp/omp.h"
 	],
 	visibility = ["//visibility:public"],
 	copts = ccv_default_copts(),
@@ -520,6 +521,9 @@ cc_library(
 	name = "cmd",
 	srcs = glob(["nnc/cmd/**/*.h"]) + glob(["nnc/cmd/**/*.c"]) + [
 		"nnc/cmd/ccv_nnc_cmd.inc"
+	],
+	hdrs = [
+		"ext_omp/omp.h"
 	],
 	includes = [
 		"."

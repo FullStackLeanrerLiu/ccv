@@ -101,6 +101,7 @@ cc_library(
 		"ccv.h",
 		"ccv_internal.h",
 		"nnc/ccv_nnc_tfb.h",
+		"//:ext_omp/omp.h",
 	],
 	includes = [
 		"."

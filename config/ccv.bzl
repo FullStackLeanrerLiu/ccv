@@ -40,6 +40,11 @@ def _ccv_setting_impl(repository_ctx):
     if repository_ctx.attr.use_openmp:
         defines.append("USE_OPENMP")
         copts.append("-fopenmp")
+        # The Swift/CUDA crosstool clang on the Linux build image ships no omp.h
+        # of its own and rejects absolute -I outside the execution root, so vendor
+        # a copy of GCC's omp.h inside the ccv repo (committed here at ext_omp/)
+        # and reach it via an execution-root-relative include path.
+        copts.append("-Iexternal/ccv/ext_omp")
         linkopts.append("-fopenmp")
     if repository_ctx.attr.use_dispatch:
         defines.append("USE_DISPATCH")

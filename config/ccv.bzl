@@ -45,7 +45,10 @@ def _ccv_setting_impl(repository_ctx):
         # a copy of GCC's omp.h inside the ccv repo (committed here at ext_omp/)
         # and reach it via an execution-root-relative include path.
         copts.append("-Iexternal/ccv/ext_omp")
-        linkopts.append("-fopenmp")
+        # clang -fopenmp emits __kmpc_* (LLVM OpenMP) refs and would link -lomp,
+        # but the image only ships the unversioned-runtime. Use the exact
+        # versioned lib (no libomp.so dev symlink required in the sandbox).
+        linkopts.append("-l:libomp.so.5")
     if repository_ctx.attr.use_dispatch:
         defines.append("USE_DISPATCH")
         copts.append("-fblocks") 

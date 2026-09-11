@@ -310,7 +310,7 @@ cc_library(
 	hdrs = [
 		"ccv.h",
 		"ccv_internal.h",
-		"ext_omp/omp.h"
+		"//:ext_omp/omp.h"
 	],
 	visibility = ["//visibility:public"],
 	copts = ccv_default_copts(),
@@ -523,7 +523,7 @@ cc_library(
 		"nnc/cmd/ccv_nnc_cmd.inc"
 	],
 	hdrs = [
-		"ext_omp/omp.h"
+		"//:ext_omp/omp.h"
 	],
 	includes = [
 		"."

@@ -2214,6 +2214,8 @@ int ccv_nnc_compat_decode_qx_int8_colwise(const void* input, const ccv_nnc_tenso
 	assert(CCV_GET_DATA_TYPE(params.datatype) == CCV_QX);
 	const int subtype = params.datatype & 0xf00;
 	const int qbits = subtype >> 8;
+	if (getenv("CCV_GEMM_INT8_DIAG"))
+		fprintf(stderr, "[QX-I8-BAIL] datatype=0x%x subtype=0x%03x qbits=%d reserved=0x%x row_len=%zu\n", params.datatype, subtype, qbits, params.reserved, row_len);
 	if (qbits != 6 && qbits != 8)
 		return -1;  // only q6p/q8p palettes supported for the INT8 path
 	const size_t count = ccv_nnc_tensor_count(params);

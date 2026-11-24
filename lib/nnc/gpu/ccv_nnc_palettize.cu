@@ -2074,6 +2074,73 @@ __global__ void _ccv_nnc_qx_int8_palette_max(const uint8_t* const a, const int n
 }
 
 template<int QBITS>
+__global__ void _ccv_nnc_qx_int8_block_write(const uint8_t* const a, const int number_in_blocks, const int blocks_per_row, const size_t block_count, const int* const col_max_bits, int8_t* const out, __half* const out_scale)
+{
+	const int palette_count = QBITS == 6 ? 64 : 256;
+	const int index_bytes = QBITS == 6 ? (number_in_blocks / 4) * 3 : number_in_blocks;
+	const size_t block_stride = (size_t)sizeof(__half) * palette_count + (size_t)index_bytes;
+	const int warps_per_block = (int)(blockDim.x >> 5);
+	const int lane = (int)(threadIdx.x & 31);
+	const int warp = (int)(threadIdx.x >> 5);
+	extern __shared__ __half smem_palette[];
+	__half* const palette = smem_palette + (size_t)warp * palette_count;
+	for (size_t b = (size_t)blockIdx.x * warps_per_block + warp; b < block_count; b += (size_t)gridDim.x * warps_per_block) {
+		const uint8_t* const base = a + block_stride * b;
+		const __half* const src_palette = (const __half*)base;
+		for (int i = lane; i < palette_count; i += 32)
+			palette[i] = src_palette[i];
+		__syncwarp();
+		const int row = (int)(b / (size_t)blocks_per_row);
+		const float m = __int_as_float(col_max_bits[row]);
+		const float inv = m > 0.f ? (127.f / m) : 1.f;
+		int8_t* const dst = out + (size_t)b * number_in_blocks;
+		if (lane == 0 && ((int)(b % (size_t)blocks_per_row)) == 0)
+			out_scale[row] = __float2half(m > 0.f ? (m * (1.f / 127.f)) : 1.f);
+		// 16 consecutive values per lane per iteration keeps the index read and the
+		// INT8 store on 16-byte boundaries (number_in_blocks is a multiple of 16).
+		const int stride = 16 * 32;
+		for (int j = lane * 16; j < number_in_blocks; j += stride) {
+			int idx[16];
+			if (QBITS == 6) {
+				const uint8_t* const q = base + sizeof(__half) * 64 + (size_t)(j / 4) * 3;
+				#pragma unroll
+				for (int t = 0; t < 4; ++t) {
+					const uint8_t u0 = q[t * 3], u1 = q[t * 3 + 1], u2 = q[t * 3 + 2];
+					idx[t * 4 + 0] = (int)(u0 >> 2);
+					idx[t * 4 + 1] = (int)(((u0 & 3) << 4) | (u1 >> 4));
+					idx[t * 4 + 2] = (int)(((u1 & 15) << 2) | (u2 >> 6));
+					idx[t * 4 + 3] = (int)(u2 & 63);
+				}
+			} else {
+				const uint8_t* const q = base + sizeof(__half) * 256 + j;
+				const uint4 raw = *(const uint4*)q;
+				idx[0] = (int)(raw.x & 0xff);
+				idx[1] = (int)((raw.x >> 8) & 0xff);
+				idx[2] = (int)((raw.x >> 16) & 0xff);
+				idx[3] = (int)((raw.x >> 24) & 0xff);
+				idx[4] = (int)(raw.y & 0xff);
+				idx[5] = (int)((raw.y >> 8) & 0xff);
+				idx[6] = (int)((raw.y >> 16) & 0xff);
+				idx[7] = (int)((raw.y >> 24) & 0xff);
+				idx[8] = (int)(raw.z & 0xff);
+				idx[9] = (int)((raw.z >> 8) & 0xff);
+				idx[10] = (int)((raw.z >> 16) & 0xff);
+				idx[11] = (int)((raw.z >> 24) & 0xff);
+				idx[12] = (int)(raw.w & 0xff);
+				idx[13] = (int)((raw.w >> 8) & 0xff);
+				idx[14] = (int)((raw.w >> 16) & 0xff);
+				idx[15] = (int)((raw.w >> 24) & 0xff);
+			}
+			int8_t o[16];
+			#pragma unroll
+			for (int t = 0; t < 16; ++t)
+				o[t] = (int8_t)__float2int_rn(__half2float(palette[idx[t]]) * inv);
+			*(int4*)(dst + j) = *(const int4*)o;
+		}
+	}
+}
+
+template<int QBITS>
 __global__ void _ccv_nnc_qx_int8_col_write(const uint8_t* const a, const size_t count, const size_t row_len, const bool scale_along_rows, const int number_in_blocks, const int* const col_max_bits, int8_t* const out, __half* const out_scale)
 {
 	const int palette_count = QBITS == 6 ? 64 : 256;
@@ -2139,17 +2206,21 @@ int ccv_nnc_compat_decode_qx_int8_colwise(const void* input, const ccv_nnc_tenso
 	if (getenv("CCV_GEMM_INT8_DIAG"))
 		fprintf(stderr, "[QX-I8] count=%zu blocks=%zu per_row=%d fast_max=%d\n", count, block_count, blocks_per_row, (int)fast_max);
 	if (qbits == 6) {
-		if (fast_max)
+		if (fast_max) {
 			_ccv_nnc_qx_int8_palette_max<6><<<grid, threads, 0, stream>>>((const uint8_t*)input, number_in_blocks, blocks_per_row, block_count, col_max_bits);
-		else
+			_ccv_nnc_qx_int8_block_write<6><<<grid, threads, warps_per_cuda_block * 64 * sizeof(__half), stream>>>((const uint8_t*)input, number_in_blocks, blocks_per_row, block_count, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
+		} else {
 			_ccv_nnc_qx_int8_col_max<6><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits);
-		_ccv_nnc_qx_int8_col_write<6><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
+			_ccv_nnc_qx_int8_col_write<6><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
+		}
 	} else {
-		if (fast_max)
+		if (fast_max) {
 			_ccv_nnc_qx_int8_palette_max<8><<<grid, threads, 0, stream>>>((const uint8_t*)input, number_in_blocks, blocks_per_row, block_count, col_max_bits);
-		else
+			_ccv_nnc_qx_int8_block_write<8><<<grid, threads, warps_per_cuda_block * 256 * sizeof(__half), stream>>>((const uint8_t*)input, number_in_blocks, blocks_per_row, block_count, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
+		} else {
 			_ccv_nnc_qx_int8_col_max<8><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits);
-		_ccv_nnc_qx_int8_col_write<8><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
+			_ccv_nnc_qx_int8_col_write<8><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
+		}
 	}
 	return 0;
 }

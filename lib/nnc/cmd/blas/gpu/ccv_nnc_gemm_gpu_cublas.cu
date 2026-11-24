@@ -162,7 +162,151 @@ static int _ccv_nnc_gemm_int8_min_tile(void)
 	return cached;
 }
 
-// Dynamic fallback threshold on M: the W8A8 path pays a fixed per-call cost
+// ---- Decoded-weight cache (CCV_GEMM_INT8_CACHE_MB) ----
+//
+// Every INT8 GEMM currently re-decodes its weight from the checkpoint codec
+// (palette for q6p/q8p, packed Q_K for i4x), which costs a full read of the
+// DiT's ~5.2 GB of weights per sampling step.  The decode is a pure function of
+// (weight bytes, codec params, layout), so the decoded INT8 matrix plus its
+// per-row scale can be cached on device and reused across steps.
+//
+// The cache is a single bump-allocated device pool: a miss decodes straight
+// into the pool (no extra copy), a hit hands out the cached pointers, and when
+// the pool is exhausted the whole generation is dropped and restarted (the
+// per-step weight traversal is sequential, so a generational reset behaves like
+// an LRU over a working set slightly larger than the pool).
+//
+// The key carries the tensor address *and* the codec/layout parameters
+// (count / reserved / row_len / subtype / transpose) because ccv recycles
+// device addresses between model loads and a bare pointer comparison would
+// alias a different tensor onto a stale decode.
+#define CCV_INT8_CACHE_MAX_ENTRIES 1024
+
+typedef struct {
+	uintptr_t data;
+	size_t count;
+	int reserved;
+	size_t row_len;
+	int subtype;
+	int transpose_w;
+	size_t off;
+	size_t bytes;
+	int valid;
+} _ccv_nnc_int8_cache_entry_t;
+
+static struct {
+	void* buf;
+	size_t cap;
+	size_t used;
+	_ccv_nnc_int8_cache_entry_t entries[CCV_INT8_CACHE_MAX_ENTRIES];
+	int n;
+	long hits;
+	long misses;
+	int failed;
+} _ccv_nnc_int8_cache_state = { 0, 0, 0, {{0}}, 0, 0, 0, 0 };
+
+static int _ccv_nnc_gemm_int8_cache_mb(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_INT8_CACHE_MB");
+		cached = v ? atoi(v) : 0;
+		if (cached < 0)
+			cached = 0;
+	}
+	return cached;
+}
+
+static int _ccv_nnc_int8_cache_key_eq(const _ccv_nnc_int8_cache_entry_t* const e, const uintptr_t data, const size_t count, const int reserved, const size_t row_len, const int subtype, const int transpose_w)
+{
+	return e->valid && e->data == data && e->count == count && e->reserved == reserved &&
+		e->row_len == row_len && e->subtype == subtype && e->transpose_w == transpose_w;
+}
+
+// Lookup: returns 1 and fills the output pointers on a hit.
+static int _ccv_nnc_int8_cache_lookup(const uintptr_t data, const size_t count, const int reserved, const size_t row_len, const int subtype, const int transpose_w, void** const out_i8, void** const out_scale)
+{
+	if (_ccv_nnc_gemm_int8_cache_mb() <= 0 || _ccv_nnc_int8_cache_state.failed)
+		return 0;
+	for (int i = 0; i < _ccv_nnc_int8_cache_state.n; i++)
+	{
+		_ccv_nnc_int8_cache_entry_t* const e = _ccv_nnc_int8_cache_state.entries + i;
+		if (_ccv_nnc_int8_cache_key_eq(e, data, count, reserved, row_len, subtype, transpose_w))
+		{
+			++_ccv_nnc_int8_cache_state.hits;
+			*out_i8 = (void*)((unsigned char*)_ccv_nnc_int8_cache_state.buf + e->off);
+			*out_scale = (void*)((unsigned char*)_ccv_nnc_int8_cache_state.buf + e->off + ((count + 15) & ~(size_t)15));
+			return 1;
+		}
+	}
+	++_ccv_nnc_int8_cache_state.misses;
+	return 0;
+}
+
+// Reserve space for one decoded weight (INT8 payload + FP16 per-row scale).
+// Returns 1 with the device pointers when the entry fits in the pool.
+static int _ccv_nnc_int8_cache_reserve(const uintptr_t data, const size_t count, const int reserved, const size_t row_len, const int subtype, const int transpose_w, const size_t scale_rows, void** const out_i8, void** const out_scale)
+{
+	const int mb = _ccv_nnc_gemm_int8_cache_mb();
+	if (mb <= 0 || _ccv_nnc_int8_cache_state.failed)
+		return 0;
+	const size_t payload = (count + 15) & ~(size_t)15;
+	const size_t scale = ((scale_rows * sizeof(__half)) + 15) & ~(size_t)15;
+	const size_t need = payload + scale;
+	if (_ccv_nnc_int8_cache_state.buf == 0)
+	{
+		const size_t cap = (size_t)mb << 20;
+		if (cudaMalloc(&_ccv_nnc_int8_cache_state.buf, cap) != cudaSuccess)
+		{
+			cudaGetLastError();
+			_ccv_nnc_int8_cache_state.failed = 1;
+			if (getenv("CCV_GEMM_INT8_DIAG"))
+				fprintf(stderr, "[INT8-CACHE] cudaMalloc(%d MB) failed, cache disabled\n", mb);
+			return 0;
+		}
+		_ccv_nnc_int8_cache_state.cap = cap;
+		if (getenv("CCV_GEMM_INT8_DIAG"))
+			fprintf(stderr, "[INT8-CACHE] pool %d MB\n", mb);
+	}
+	if (need > _ccv_nnc_int8_cache_state.cap)
+		return 0;  // single tensor larger than the pool: stream it through scratch
+	if (_ccv_nnc_int8_cache_state.used + need > _ccv_nnc_int8_cache_state.cap)
+	{
+		// Generational reset: the weights are visited in a fixed order per step,
+		// so dropping the whole pool costs one cold pass instead of fragmenting.
+		_ccv_nnc_int8_cache_state.used = 0;
+		for (int i = 0; i < _ccv_nnc_int8_cache_state.n; i++)
+			_ccv_nnc_int8_cache_state.entries[i].valid = 0;
+		_ccv_nnc_int8_cache_state.n = 0;
+	}
+	if (_ccv_nnc_int8_cache_state.n >= CCV_INT8_CACHE_MAX_ENTRIES)
+	{
+		_ccv_nnc_int8_cache_state.used = 0;
+		for (int i = 0; i < _ccv_nnc_int8_cache_state.n; i++)
+			_ccv_nnc_int8_cache_state.entries[i].valid = 0;
+		_ccv_nnc_int8_cache_state.n = 0;
+	}
+	_ccv_nnc_int8_cache_entry_t* const e = _ccv_nnc_int8_cache_state.entries + _ccv_nnc_int8_cache_state.n;
+	*e = (_ccv_nnc_int8_cache_entry_t){
+		.data = data, .count = count, .reserved = reserved, .row_len = row_len,
+		.subtype = subtype, .transpose_w = transpose_w,
+		.off = _ccv_nnc_int8_cache_state.used, .bytes = need, .valid = 0,
+	};
+	_ccv_nnc_int8_cache_state.used += need;
+	++_ccv_nnc_int8_cache_state.n;
+	*out_i8 = (void*)((unsigned char*)_ccv_nnc_int8_cache_state.buf + e->off);
+	*out_scale = (void*)((unsigned char*)_ccv_nnc_int8_cache_state.buf + e->off + payload);
+	return 1;
+}
+
+static void _ccv_nnc_int8_cache_commit(void)
+{
+	if (_ccv_nnc_int8_cache_state.n > 0)
+		_ccv_nnc_int8_cache_state.entries[_ccv_nnc_int8_cache_state.n - 1].valid = 1;
+}
+
+// Dynamic fallback threshold on M// Dynamic fallback threshold on M: the W8A8 path pays a fixed per-call cost
 // (decode K*N weights, quantize M*K activations) that only amortizes once M is
 // large enough; below it cuBLAS FP16 is strictly faster.  Kept env-tunable so it
 // can be calibrated per checkpoint family.
@@ -544,10 +688,10 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		void* const scratch = ccv_nnc_stream_context_get_workspace(stream_context, scratch_size, CCV_TENSOR_GPU_MEMORY);
 		scratch_off = (scratch_off + 15) & ~(size_t)15;
 		int8_t* const a_i8 = (int8_t*)((unsigned char*)scratch + scratch_off); scratch_off += (a_count + 15) & ~(size_t)15;
-		int8_t* const w_i8 = (int8_t*)((unsigned char*)scratch + scratch_off); scratch_off += (w_count + 3) & ~(size_t)3;
+		int8_t* const w_i8_scratch = (int8_t*)((unsigned char*)scratch + scratch_off); scratch_off += (w_count + 3) & ~(size_t)3;
 		int* const c_i32 = (int*)((unsigned char*)scratch + scratch_off); scratch_off += (b_count * 4 + 3) & ~(size_t)3;
 		__half* const a_scale = (__half*)((unsigned char*)scratch + scratch_off); scratch_off += (a_rows * sizeof(__half) + 3) & ~(size_t)3;
-		__half* const w_scale = (__half*)((unsigned char*)scratch + scratch_off); scratch_off += (w_cols * sizeof(__half) + 3) & ~(size_t)3;
+		__half* const w_scale_scratch = (__half*)((unsigned char*)scratch + scratch_off); scratch_off += (w_cols * sizeof(__half) + 3) & ~(size_t)3;
 		int* const row_max = (int*)((unsigned char*)scratch + scratch_off); scratch_off += (a_rows * sizeof(int) + 3) & ~(size_t)3;
 		ccv_nnc_tensor_param_t w_params = w->info;
 		// Decode q6p/q8p palette weight straight to INT8 (1 byte/element) plus a
@@ -569,9 +713,43 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			const char* const m = getenv("CCV_GEMM_INT8_SKIP");
 			s_skip_mask = m ? atoi(m) : 0;
 		}
-		const int decoded = s_skip_mask & 1 ? 0 : (w_packed ?
+		// Decoded-weight cache: on a hit the pointers come from the pool and the
+		// decode pass is skipped entirely; on a miss the decode writes straight
+		// into the pool so no extra copy is needed.
+		const size_t w_row_len = (size_t)w_params.dim[1];
+		const size_t w_scale_rows = transpose_w ? ((w_count + w_row_len - 1) / w_row_len) : w_row_len;
+		int8_t* w_i8 = w_i8_scratch;
+		__half* w_scale = w_scale_scratch;
+		int cache_hit = 0, cache_reserved = 0;
+		if (!(s_skip_mask & 1))
+		{
+			uintptr_t w_key = (uintptr_t)w->data.u8;
+			if (_ccv_nnc_gemm_int8_cache_lookup(w_key, w_count, w_params.reserved, w_row_len, w_subtype, transpose_w, (void**)&w_i8, (void**)&w_scale))
+				cache_hit = 1;
+			else if (_ccv_nnc_int8_cache_reserve(w_key, w_count, w_params.reserved, w_row_len, w_subtype, transpose_w, w_scale_rows, (void**)&w_i8, (void**)&w_scale))
+				cache_reserved = 1;
+			else
+			{
+				w_i8 = w_i8_scratch;
+				w_scale = w_scale_scratch;
+			}
+		}
+		const int decoded = (s_skip_mask & 1 || cache_hit) ? 0 : (w_packed ?
 			ccv_nnc_compat_decode_8i_rowwise_x_int8_colwise(w->data.u8, w_params, w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context) :
 			ccv_nnc_compat_decode_qx_int8_colwise(w->data.u8, w_params, w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context));
+		if (cache_reserved)
+		{
+			if (decoded == 0)
+				_ccv_nnc_int8_cache_commit();
+			else
+			{
+				// the decode refused this layout: drop the reservation
+				--_ccv_nnc_int8_cache_state.n;
+				_ccv_nnc_int8_cache_state.used = _ccv_nnc_int8_cache_state.entries[_ccv_nnc_int8_cache_state.n].off;
+				w_i8 = w_i8_scratch;
+				w_scale = w_scale_scratch;
+			}
+		}
 		const half* a_src = (const half*)a->data.f16;
 		int int8_ok = (decoded == 0);
 		if (diag8)
@@ -636,7 +814,9 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 					s_diag_call = v ? (atoi(v) != 0) : 0;
 				}
 				if (s_diag_call)
-					fprintf(stderr, "[GEMM-DIAG] INT8 GEMM: M=%d K=%d N=%d subtype=0x%03x format=0x%x h256=%d\n", b_rows, a_cols, b_cols, w_subtype, w_params.reserved, w_h256);
+					fprintf(stderr, "[GEMM-DIAG] INT8 GEMM: M=%d K=%d N=%d subtype=0x%03x format=0x%x h256=%d cache=%s pool_used=%zuMB hits=%ld misses=%ld\n", b_rows, a_cols, b_cols, w_subtype, w_params.reserved, w_h256,
+						cache_hit ? "hit" : (cache_reserved ? "miss" : "off"),
+						_ccv_nnc_int8_cache_state.used >> 20, _ccv_nnc_int8_cache_state.hits, _ccv_nnc_int8_cache_state.misses);
 			}
 			return CCV_NNC_EXEC_SUCCESS;
 		}

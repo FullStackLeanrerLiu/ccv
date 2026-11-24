@@ -228,7 +228,7 @@ static inline ccv_nnc_tensor_param_t ccv_nnc_tensor_8i_rowwise(const ccv_nnc_ten
 
 static inline int ccv_nnc_8i_rowwise_x_group_size(const int format)
 {
-	switch (format)
+	switch (format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)
 	{
 		case CCV_NNC_QX_8I_ROWWISE_Q5_K:
 		case CCV_NNC_QX_8I_ROWWISE_Q4_K:
@@ -236,8 +236,10 @@ static inline int ccv_nnc_8i_rowwise_x_group_size(const int format)
 		case CCV_NNC_QX_8I_ROWWISE_Q2_K:
 		case CCV_NNC_QX_8I_ROWWISE_IQ2_S:
 		case CCV_NNC_QX_8I_ROWWISE_IQ3_S:
+		case CCV_NNC_QX_8I_ROWWISE_IQ1_M:
 			return 16;
 		case CCV_NNC_QX_8I_ROWWISE_IQ2_XXS:
+		case CCV_NNC_QX_8I_ROWWISE_IQ1_S:
 			return 32;
 		case CCV_NNC_QX_8I_ROWWISE_Q6_K:
 		case CCV_NNC_QX_8I_ROWWISE_IQ2_XS:
@@ -251,7 +253,7 @@ static inline int ccv_nnc_8i_rowwise_x_group_size(const int format)
 
 static inline int ccv_nnc_8i_rowwise_x_group_bits(const int format)
 {
-	switch (format)
+	switch (format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)
 	{
 		case CCV_NNC_QX_8I_ROWWISE_Q5_K:
 			return 88;
@@ -266,7 +268,10 @@ static inline int ccv_nnc_8i_rowwise_x_group_bits(const int format)
 		case CCV_NNC_QX_8I_ROWWISE_IQ2_XS:
 			return 21;
 		case CCV_NNC_QX_8I_ROWWISE_IQ3_XXS:
+		case CCV_NNC_QX_8I_ROWWISE_IQ1_M:
 			return 28;
+		case CCV_NNC_QX_8I_ROWWISE_IQ1_S:
+			return 50;
 		case CCV_NNC_QX_8I_ROWWISE_IQ2_XXS:
 			return 64;
 		case CCV_NNC_QX_8I_ROWWISE_Q6_K:
@@ -280,7 +285,11 @@ static inline int ccv_nnc_8i_rowwise_x_group_bits(const int format)
 static inline ccv_nnc_tensor_param_t ccv_nnc_tensor_8i_rowwise_x(const ccv_nnc_tensor_param_t params, const int format)
 {
 	assert(params.datatype == CCV_16F || params.datatype == CCV_32F || params.datatype == CCV_64F || params.datatype == CCV_16BF);
-	assert(ccv_nnc_8i_rowwise_x_group_size(format) > 0);
+	const int nd = ccv_nnc_tensor_nd(params.dim);
+	if (format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)
+	{
+		assert(nd > 0 && params.dim[nd - 1] > 0 && params.dim[nd - 1] % 256 == 0);
+	}
 	ccv_nnc_tensor_param_t new_params = params;
 	new_params.datatype = ((params.datatype >> 12) & 0xff) | CCV_QX | CCV_NNC_QX_8I_ROWWISE_X;
 	new_params.reserved = format;
@@ -297,7 +306,9 @@ static inline size_t ccv_nnc_tensor_data_size_without_padding(const ccv_nnc_tens
 			return 0;
 		const int qx_datatype = (params.datatype & 0xff) << 12;
 		const int qx_subtype = params.datatype & 0xf00;
-		if (qx_subtype >= 0x400 && qx_subtype <= 0x800)
+		if (qx_subtype == CCV_NNC_QX_EPHERMAL_STAGING)
+			data_size = 1;
+		else if (qx_subtype >= 0x400 && qx_subtype <= 0x800)
 		{
 			const int number_in_blocks = params.reserved;
 			const int num_blocks = (int)((count + number_in_blocks - 1) / number_in_blocks);
@@ -315,6 +326,10 @@ static inline size_t ccv_nnc_tensor_data_size_without_padding(const ccv_nnc_tens
 		} else if (qx_subtype == CCV_NNC_QX_8I_ROWWISE_X) {
 			const int nd = ccv_nnc_tensor_nd(params.dim);
 			const int row_length = params.dim[nd - 1];
+			if (params.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)
+			{
+				assert(row_length > 0 && row_length % 256 == 0);
+			}
 			assert(row_length > 0);
 			assert(count % row_length == 0);
 			const ssize_t row_count = count / row_length;

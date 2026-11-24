@@ -27,21 +27,6 @@
  */
 void ccv_nnc_init(void);
 
-/**
- * Detach this thread's MPS command buffers, scratch and caches from default execution.
- * Call before independent GPU work, with no command buffer checked out. This
- * does not copy pending work or synchronize tensors from default execution.
- * Returns 1 when detached, 0 when already detached or MPS is unavailable.
- * State is released at thread exit. It does not follow work onto other threads.
- */
-int ccv_nnc_fork(void);
-/**
- * Finish this thread's detached GPU work and restore default execution.
- * Optional for dedicated threads; required before returning a pooled worker.
- * Call only to balance a fork that returned 1, with no active encoding.
- */
-void ccv_nnc_join(void);
-
 enum {
 	CCV_NNC_DISABLE_MIXED_MPS_GEMM = 0x1,
 	CCV_NNC_DISABLE_MIXED_MPS_SOFTMAX = 0x2,
@@ -52,8 +37,6 @@ enum {
 	CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS = 0x40,
 	CCV_NNC_DISABLE_MFA_ANE = 0x80,
 	CCV_NNC_DISABLE_MFA_GEMM_SPECIALIZING_M = 0x100,
-	CCV_NNC_DISABLE_MFA_ATTENTION_SPECIALIZING_C = 0x200,
-	CCV_NNC_DISABLE_MFA_ANE_AND_GPU = 0x400,
 };
 /**
  * Enable system-wide specific flag.
@@ -135,7 +118,6 @@ enum {
 
 enum {
 	CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN = 0x1, /**< Avoid duplicating the activation when routing a single input token. */
-	CCV_NNC_MOE_ROUTING_SIGMOID = 0x2, /**< Score experts with sigmoid(logit) instead of sqrt(softplus(logit)). */
 };
 
 /**
@@ -203,14 +185,12 @@ typedef struct {
 			float epsilon; /**< [rmsnorm.epsilon] The epsilon for standard derivation. */
 			float scale; /**< [rmsnorm.scale] The scale applied to the final output. */
 			int elementwise_affine; /**< [rmsnorm.elementwise_affine] Whether it supports scale. */
-			int clip; /**< [rmsnorm.clip] If 1, the factor scale / rms never exceeds 1, so the output is the input whenever its RMS is within the scale: an L2 clip at scale * sqrt(n). Forward only. */
 		} rmsnorm;
 		struct {
 			int axis[CCV_NNC_MAX_DIM_ALLOC]; /**< [rmsnorm_gated.axis[]] The axis selected to compute mean / variance. */
 			int count; /**< [rmsnorm_gated.count] The number of axis selected. */
 			float epsilon; /**< [rmsnorm_gated.epsilon] The epsilon for RMS normalization before gated swish multiply. */
 			int elementwise_affine; /**< [rmsnorm_gated.elementwise_affine] Whether it supports scale. */
-			int sigmoid_gate; /**< [rmsnorm_gated.sigmoid_gate] Whether to multiply by sigmoid(gate) instead of swish(gate). */
 		} rmsnorm_gated;
 		struct {
 			int axis[CCV_NNC_MAX_DIM_ALLOC]; /**< [rmsnorm_cmul.axis[]] The axis selected to compute the root mean square. */
@@ -302,23 +282,7 @@ typedef struct {
 		struct {
 			int log_decay; /**< [gated_delta.log_decay] If 1, input 3 is log-decay and should be exponentiated. If 0, input 3 is precomputed decay. */
 			int state_checkpoint_count; /**< [gated_delta.state_checkpoint_count] Number of pre-final states to append after the final recurrent state. */
-			int qk_l2norm; /**< [gated_delta.qk_l2norm] If 1, q and k are L2-normalized per head, x / sqrt(sum(x^2) + 1e-6) as in FLA, and q is then scaled by q_scale. */
-			float q_scale; /**< [gated_delta.q_scale] Scale of the L2-normalized q. */
-			int sigmoid_gate; /**< [gated_delta.sigmoid_gate] If 1, input 3 is a raw per key channel gate, inputs 6 and 7 are an FP32 bias [Hv * Dk] and an FP32 per head scale [Hv], and the log decay is gate_lower_bound * sigmoid(scale * (input 3 + bias)). Needs log_decay. */
-			float gate_lower_bound; /**< [gated_delta.gate_lower_bound] Lower bound of the sigmoid gate's log decay. */
-			int sigmoid_beta; /**< [gated_delta.sigmoid_beta] If 1, beta is sigmoid(input 4). */
 		} gated_delta;
-		struct {
-			int silu; /**< [causal_convolution.silu] If 1, the output is SiLU of the convolution. */
-			int state_checkpoint_count; /**< [causal_convolution.state_checkpoint_count] Number of rows past kernel_size - 1 the next rows keep, so the rows before each of the last tokens are kept too. */
-		} causal_convolution;
-		struct {
-			float epsilon; /**< [attention_residual.epsilon] The epsilon of the RMS normalization of each state. */
-			float scale; /**< [attention_residual.scale] The scale applied to the dot products of the queries and the normalized states. */
-		} attention_residual;
-		struct {
-			float epsilon; /**< [message_gate.epsilon] The epsilon of the RMS normalizations of the state and of the message. */
-		} message_gate;
 		struct {
 			float min; /**< [clamp.min] The minimum, NaN is no min. */
 			float max; /**< [clamp.max] The maximum, NaN is no max. */
@@ -343,12 +307,6 @@ typedef struct {
 			float beta; /**< [swish.beta] The beta parameter in swish: x * sigmoid(beta * x). */
 		} swish;
 		struct {
-			float soft_cap; /**< [tanh.soft_cap] The soft cap in soft_cap * tanh(x / soft_cap). 0 or 1 is the plain tanh. */
-		} tanh;
-		struct {
-			float minimum_magnitude; /**< [signed_sqrt.minimum_magnitude] Finite positive floor for abs(x) before the sign-preserving square root. Backward uses the active derivative at the floor and zero inside it (including zero). */
-		} signed_sqrt;
-		struct {
 			float beta; /**< [swish_mul.beta] The beta parameter in swish: x * sigmoid(beta * x). */
 			float scale; /**< [swish_mul.scale] The scale applied to value * swish(gate). */
 			float clamp; /**< [swish_mul.clamp] If positive, clamp value symmetrically and gate from above before applying swish. */
@@ -356,14 +314,7 @@ typedef struct {
 		} swish_mul;
 		struct {
 			float clamp; /**< [segmented_swiglu.clamp] If positive, clamp the up projection symmetrically and the gate projection from above. */
-			float gate_soft_cap; /**< [segmented_swiglu.gate_soft_cap] If positive, the gate's linear factor is gate_soft_cap * tanh(gate / gate_soft_cap), while the sigmoid reads the gate itself. */
-			float up_soft_cap; /**< [segmented_swiglu.up_soft_cap] If positive, the up projection is up_soft_cap * tanh(up / up_soft_cap). */
 		} segmented_swiglu;
-		struct {
-			float clamp; /**< [swiglu.clamp] If positive, clamp the up projection symmetrically and the gate projection from above. */
-			float gate_soft_cap; /**< [swiglu.gate_soft_cap] If positive, the gate's linear factor is gate_soft_cap * tanh(gate / gate_soft_cap), while the sigmoid reads the gate itself. */
-			float up_soft_cap; /**< [swiglu.up_soft_cap] If positive, the up projection is up_soft_cap * tanh(up / up_soft_cap). */
-		} swiglu;
 		struct {
 			float exponent; /**< [pow.exponent] The exponent in y = x ^ exponent. */
 		} pow;
@@ -373,41 +324,23 @@ typedef struct {
 			int is_varlen; /**< [scaled_dot_product_attention.is_varlen] Whether Q, K and V are packed variable-length sequences with sequence offsets supplied as inputs. */
 			int max_seqlen_q; /**< [scaled_dot_product_attention.max_seqlen_q] The maximum query sequence length for packed variable-length attention. */
 			int max_seqlen_kv; /**< [scaled_dot_product_attention.max_seqlen_kv] The maximum key / value sequence length for packed variable-length attention. */
-			int flags; /**< [scaled_dot_product_attention.flags] CCV_NNC_GEMM_16F / CCV_NNC_GEMM_32F select the preferred intermediate precision.
-			               On supported NA INT8 forward paths, CCV_NNC_GEMM_8I alone quantizes Q/K and P/V; adding either floating flag keeps P/V in the input precision with FP32 PV accumulation.
-			               For FP16 input, CCV_NNC_GEMM_8I alone uses FP16 intermediates and saved logsumexp. CCV_NNC_GEMM_32F requests FP32; an explicit CCV_NNC_GEMM_16F takes precedence if both are present.
-			               Quantized backward retains quantized P/V regardless of the floating flags. */
+			int flags; /**< [scaled_dot_product_attention.flags] Which precision is preferred for accumulator, FP16 or FP32, and whether to opt into quantized attention on supported backends. */
 			int deterministic; /**< [scaled_dot_product_attention.deterministic] Whether we want the attention computation to be deterministic (CUDA only). */
-			int attention_sinks; /**< [scaled_dot_product_attention.attention_sinks] Whether an attention sink tensor is supplied as an input: a scalar, one for each query head, or one for each query and head as [batch, R, Hq]. */
+			int attention_sinks; /**< [scaled_dot_product_attention.attention_sinks] Whether a scalar or per-query-head attention sink tensor is supplied as an input. */
 			int sliding_window; /**< [scaled_dot_product_attention.sliding_window] Causal sliding-window size, including the current token. 0 disables sliding-window attention. */
-			int use_hadamard; /**< [scaled_dot_product_attention.use_hadamard] Request a fused Q/K Hadamard transform during NA INT8 forward attention for supported head dimensions. Ignored by other implementations and backward. */
-			int relative_bias; /**< [scaled_dot_product_attention.relative_bias] Whether a relative-position bias tensor [batch, R, Hq, extent] is supplied as an input. A query's own key is at column row + C - R; the key d positions before it, for 0 <= d < extent, adds the query's bias at d to its score. Forward only. */
 		} scaled_dot_product_attention;
-		struct {
-			float scale; /**< Multiplier for Q.K logits. */
-			float tau; /**< Threshold standard-deviation multiplier; higher selects fewer exact blocks. */
-			int block_size; /**< KV summary block size. */
-			int approximation_start; /**< Inclusive start of the eligible query AND KV interval. */
-			int approximation_end; /**< Exclusive end; interactions with its complement remain token-resolution. */
-			int query_block_size; /**< 0 uses block_size. */
-			int local_block_radius; /**< Always evaluate this many neighboring KV blocks exactly. */
-		} sol_attention;
 		struct {
 			float scale; /**< [scaled_dot_product_arg_partition.scale] The scale we multiple to the summed positive dot product of Q & K. */
 			int kth; /**< [scaled_dot_product_arg_partition.kth] How many compressed-row ids to retain per query token. */
 			int is_causal; /**< [scaled_dot_product_arg_partition.is_causal] Whether to apply DS4 compressed causal visibility. */
 			int compression_ratio; /**< [scaled_dot_product_arg_partition.compression_ratio] Token-to-compressed-row ratio for causal visibility. */
 			int query_offset; /**< [scaled_dot_product_arg_partition.query_offset] Absolute token offset of the first query row. */
-			int candidate_block_size; /**< [scaled_dot_product_arg_partition.candidate_block_size] Compressed keys per candidate block. Positive with candidate input / output. */
-			int candidate_kth; /**< [scaled_dot_product_arg_partition.candidate_kth] Candidate pool width P. Optional input 3 or output 1 is int32 [T, P] block ids, padded with -1. Input duplicates and invalid ids are ignored. Output ids are ascending and include the newest reachable block. A producer's row selection is unrestricted. Input and output pools are mutually exclusive. */
-			int sort_indices; /**< [scaled_dot_product_arg_partition.sort_indices] Sort selected valid row ids ascending, followed by -1. Zero preserves score order when C > kth; full-width selections enumerate eligible row ids ascending, including candidate-restricted readers. */
 		} scaled_dot_product_arg_partition;
 		struct {
 			float scale; /**< [sparse_indexed_attention.scale] The scale we multiple to the dot product of Q & K. */
 			int is_causal; /**< [sparse_indexed_attention.is_causal] Whether to apply tail-aligned causal visibility to the dense K/V rows. */
 			int attention_sinks; /**< [sparse_indexed_attention.attention_sinks] Whether a scalar or per-query-head attention sink tensor is supplied as an input. */
 			int sliding_window; /**< [sparse_indexed_attention.sliding_window] Causal sliding-window size for dense K/V rows, including the current token. 0 disables sliding-window attention. */
-			int block_size; /**< [sparse_indexed_attention.block_size] If greater than 1, each sparse index i selects rows [i * block_size, (i + 1) * block_size), and causal dense rows start at the query's own block boundary (the incomplete block). Block boundaries are multiples of block_size counted from dense row 0. Requires is_causal, no sliding window, and non-empty sparse K/V. */
 		} sparse_indexed_attention;
 		struct {
 			float scale; /**< [walsh_hadamard_transform.scale] The scale applied after the Walsh-Hadamard transform. */
@@ -416,19 +349,13 @@ typedef struct {
 			int count; /**< [hyper_connection.count] Number of hyper-connection streams. */
 			int sinkhorn_iterations; /**< [hyper_connection.sinkhorn_iterations] Number of alternating Sinkhorn column normalizations. */
 			float epsilon; /**< [hyper_connection.epsilon] Numerical epsilon used by the gates and Sinkhorn normalization. */
-			float norm_epsilon; /**< [hyper_connection.norm_epsilon] RMSNorm epsilon of the fused mix, which normalizes both the flattened residual before the mixing projection and the collapsed residual. */
 		} hyper_connection;
 		struct {
 			int kth; /**< [moe_routing.kth] Number of experts selected for each token. */
 			float weight_scale; /**< [moe_routing.weight_scale] Scale applied after normalizing the selected expert weights. */
 			int preselected; /**< [moe_routing.preselected] Whether expert IDs are supplied rather than selected from the biased routing scores. */
 			int flags; /**< [moe_routing.flags] Optional routing behavior, such as avoiding activation duplication for a single input token. */
-			float normalization_epsilon; /**< [moe_routing.normalization_epsilon] Finite, nonnegative epsilon. Zero retains the denominator floor of 2^-14; positive values use sum + epsilon in FP32. */
 		} moe_routing;
-		struct {
-			int resident_slots; /**< [moe_weights_streaming.resident_slots] Number of expert slots retained for decode. */
-			int routing_width; /**< [moe_weights_streaming.routing_width] Number of route weights that identifies decode. */
-		} moe_weights_streaming;
 		struct {
 			int datatype; /**< [conform_data_format.datatype] The data format to emulate while retaining Float32 storage. */
 			int preserved_tail; /**< [conform_data_format.preserved_tail] Number of values at the end of each row to leave unchanged. */
@@ -765,13 +692,6 @@ enum {
 	CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND = 0x2, /**< Defer tensor map until read on supported devices. */
 };
 /**
- * Set the maximum number of bytes in each shared whole-file mapping. A tensor
- * outside the shared prefix falls back to an eager per-tensor mapping. This is
- * a Metal-only option and only affects mappings created after the call.
- * @param size_limit The maximum shared mapping size, or 0 to map the complete file.
- */
-void ccv_nnc_set_whole_file_mapping_size_limit(size_t size_limit);
-/**
  * Create a new tensor with data from a file. This will create a mmap tensor if that is preferred.
  * @param params Tensor parameters.
  * @param filename The file to load tensor content from.
@@ -1099,20 +1019,6 @@ void ccv_nnc_set_queue_watermark(int state);
  */
 CCV_WARN_UNUSED(int) ccv_nnc_queue_watermark(void);
 /**
- * Set the watermark, in bytes, of streamed weights staged for GPU commands that have not completed.
- * A streaming call that would pass it commits and waits for the commands ahead of it; a call with
- * none ahead of it always proceeds, so the most a single call stages is the floor. This is a
- * Metal-only option and only counts what is staged after the call.
- * @param bytes The watermark, or 0 for none.
- */
-void ccv_nnc_set_weights_streaming_watermark_bytes(size_t bytes);
-/**
- * Get the watermark of streamed weights staged for GPU commands that have not completed. This is a
- * Metal-only option.
- * @return The watermark in bytes, or 0 for none.
- */
-CCV_WARN_UNUSED(size_t) ccv_nnc_weights_streaming_watermark_bytes(void);
-/**
  * Set the device mapping to use custom order for device rather than driver imposed order. This is helpful
  * to manage code where which GPU to use have no control over. The previous permutation is cleared up on
  * each call and you can set 0 size device map to clear up all custom mapping.
@@ -1130,19 +1036,10 @@ void ccv_nnc_set_device_permutation(const int type, const int* const device_map,
  * @param path_to_write The file path to write binary artifacts. Whether it is a file or directory is implementation dependent.
  */
 void ccv_nnc_set_binary_artifacts(const char** const paths_to_read, const int paths_to_read_size, const char* const path_to_write);
-/**
- * Remove system level cache artifacts and other resources.
- */
-void ccv_nnc_vacuum(void);
-/**
- * Abort any on-going execution on heterogeneous hardware.
- */
-void ccv_nnc_abort(void);
 
 enum {
 	CCV_NNC_QX_8I_ROWWISE = 0x900,
 	CCV_NNC_QX_8I_ROWWISE_X = 0xa00,
-	CCV_NNC_QX_EPHERMAL_STAGING = 0xf00,
 };
 
 /* Packed row-wise int8-compatible low-bit payload formats. */
@@ -1231,29 +1128,13 @@ void ccv_nnc_dequantize_8i_rowwise(const void* input, const int datatype, const 
 CCV_WARN_UNUSED(size_t) ccv_nnc_8i_rowwise_x_data_size(const int format, const int datatype, const size_t input_length, const size_t row_length);
 /**
  * Quantize a memory region into a row-wise-x int8-compatible format.
- * OR the codec with CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 to rotate each group
- * of 256 floating-point weights before scale fitting and packing. With this
- * modifier, imatrix must be calibrated on rotated activations.
- * Returns 0 without writing output for invalid shape or insufficient
- * output space. H256 requires a positive row_length divisible by 256.
  * @param imatrix Optional per-column importance weights. Pass 0 for unweighted MSE.
  * @param imatrix_length The number of elements in @p imatrix. It must be a multiple of @p row_length.
  * If it contains multiple row-length slices, rows are evenly partitioned across these slices.
- * @param hessian Optional row-major row_length x row_length Hessian of the row error, e.g. the
- * input second moments E[x x^T] (the imatrix is its diagonal). Used instead of @p imatrix (passing
- * both returns 0). The row error e is then fitted to minimize e H e^T: groups are rounded in order
- * and each group's error is fed back into the targets of later groups (block LDLQ). A diagonal
- * Hessian is the imatrix path. It is used as given apart from a tiny ridge for positive
- * definiteness, so shrink / damp a sampled Hessian before passing it. Not supported with
- * CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 (returns 0).
- * @param hessian_length The number of elements in @p hessian. It must be a multiple of
- * row_length * row_length. Multiple slices partition rows evenly, as with imatrix.
  */
 CCV_WARN_UNUSED(size_t) ccv_nnc_quantize_8i_rowwise_x(const void* input, const int datatype, const int memory_type, const size_t input_length, const size_t row_length, const int format, const float* const imatrix, const size_t imatrix_length, const float* const hessian, const size_t hessian_length, void* output, const size_t output_length);
 /**
  * Dequantize a row-wise-x int8-compatible format back to @p datatype.
- * H256 logical-weight decoding is not supported yet.
- * Passing only the base codec explicitly decodes the stored rotated values.
  */
 void ccv_nnc_dequantize_8i_rowwise_x(const void* input, const int datatype, const int memory_type, const size_t input_length, const size_t row_length, const int format, void* output, const size_t output_length);
 
@@ -4314,19 +4195,6 @@ void ccv_cnnp_model_set_gradient_checkpointing(ccv_cnnp_model_t* const model, co
  */
 int ccv_cnnp_model_gradient_checkpointing(ccv_cnnp_model_t* const model);
 /**
- * Set the minimum occurrence index for this model's name when generating parameter names.
- * Same-name models in the same naming scope continue counting above previously assigned indices.
- * This setting does not propagate to children. Set it before compiling the enclosing model.
- * @param model The model whose own name is numbered.
- * @param start_index A nonnegative minimum index (default: 0).
- */
-void ccv_cnnp_model_set_start_index(ccv_cnnp_model_t* const model, const int start_index);
-/**
- * Get the configured minimum occurrence index, not the index assigned during compilation.
- * @param model The model whose own name is numbered.
- */
-int ccv_cnnp_model_start_index(ccv_cnnp_model_t* const model);
-/**
  * Set compile parameters on the model so it compiles the graph with the said parameters.
  * @param model The composed model.
  * @param compile_params A ccv_nnc_symbolic_graph_compile_param_t struct defines compilation parameters.
@@ -4559,21 +4427,6 @@ CCV_WARN_UNUSED(ccv_nnc_stream_context_t*) ccv_cnnp_model_default_stream(const c
  */
 CCV_WARN_UNUSED(uint64_t) ccv_cnnp_model_memory_size(const ccv_cnnp_model_t* const model);
 /**
- * Pin or unpin whole-file-backed weight mappings of already loaded model parameters. This
- * does not compile the model or materialize on-demand weights. Other allocations
- * are untouched. Call after loading the parameters.
- * On Metal, pinned parameter buffers are kept GPU-resident with a residency set, and each
- * backing mapping is also mlocked as best effort unless it is larger than half of physical
- * memory. Where residency sets are unavailable, mlock is the only pin.
- * Repeated calls are idempotent; unpin before replacing parameters.
- * Currently implemented for Metal whole-file mappings; other backends are no-ops.
- * @param model The composed model.
- * @param pin_memory Nonzero to pin, zero to unpin.
- * @return 0 for success or no work, -1 if any pin or unpin failed during this call. A failed
- *         mlock is not a failure when GPU residency succeeded.
- */
-int ccv_cnnp_model_pin_memory(ccv_cnnp_model_t* const model, const int pin_memory);
-/**
  * Free a given model.
  * @param model The composed model.
  */
@@ -4772,11 +4625,10 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_relu(const char* const name);
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_sigmoid(const char* const name);
 /**
  * A tanh activation layer model.
- * @param soft_cap The soft cap in soft_cap * tanh(x / soft_cap), 1 is the plain tanh.
  * @param name The unique name of the model.
  * @return A tanh activation layer model.
  */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_tanh(const float soft_cap, const char* const name);
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_tanh(const char* const name);
 /**
  * An exp activation layer model.
  * @param name The unique name of the model.
@@ -4919,12 +4771,11 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_group_norm(const int group_axis, con
  * @param axis_count How many axis we count as feature.
  * @param elementwise_affine Whether it contains scale.
  * @param scale The scale applied to the final output.
- * @param clip If 1, the factor scale / rms never exceeds 1, so the output is the input whenever its RMS is within the scale: an L2 clip at scale * sqrt(n).
  * @param is_trainable Whether the parameters of this model can be trained.
  * @param name The unique name of the model.
  * @return A rmsnorm model.
  */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rmsnorm(const float epsilon, const int axis[CCV_NNC_MAX_DIM_ALLOC], const int axis_count, const int elementwise_affine, const float scale, const int clip, const int is_trainable, const char* const name);
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rmsnorm(const float epsilon, const int axis[CCV_NNC_MAX_DIM_ALLOC], const int axis_count, const int elementwise_affine, const float scale, const int is_trainable, const char* const name);
 /**
  * A rmsnorm complex multiplication model.
  * Computes RMSNorm(x) complex-multiplied by rotation, optionally with an elementwise scale.
@@ -4939,17 +4790,16 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rmsnorm(const float epsilon, const i
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rmsnorm_cmul(const float epsilon, const int axis[CCV_NNC_MAX_DIM_ALLOC], const int axis_count, const int elementwise_affine, const int is_trainable, const char* const name);
 /**
  * A rmsnorm gated model.
- * Computes RMSNorm(x) * swish(gate), or RMSNorm(x) * sigmoid(gate), optionally with an elementwise scale.
+ * Computes RMSNorm(x) * swish(gate), optionally with an elementwise scale.
  * @param epsilon The epsilon in rmsnorm parameter.
  * @param axis The axis are the feature axis to compute norm.
  * @param axis_count How many axis we count as feature.
  * @param elementwise_affine Whether it contains scale.
- * @param sigmoid_gate Whether to gate with sigmoid(gate) instead of swish(gate).
  * @param is_trainable Whether the parameters of this model can be trained.
  * @param name The unique name of the model.
  * @return A rmsnorm gated model.
  */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rmsnorm_gated(const float epsilon, const int axis[CCV_NNC_MAX_DIM_ALLOC], const int axis_count, const int elementwise_affine, const int sigmoid_gate, const int is_trainable, const char* const name);
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rmsnorm_gated(const float epsilon, const int axis[CCV_NNC_MAX_DIM_ALLOC], const int axis_count, const int elementwise_affine, const int is_trainable, const char* const name);
 /**
  * Add two input tensors together. Different from sum because this support broadcasting.
  * @param p The weight for the first input.
@@ -4986,16 +4836,6 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_div(const int reciprocal, const char
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_sqrt(const char* const name);
 /**
- * Computes copysign(sqrt(max(abs(x), minimum_magnitude)), x) element-wise.
- * Signed zeros produce signed sqrt(minimum_magnitude). Backward is zero for
- * abs(x) < minimum_magnitude (including zero), and uses the active derivative
- * 0.5 / sqrt(abs(x)) at and above the boundary.
- * @param minimum_magnitude A finite, positive floor on the input magnitude.
- * @param name The unique name of the model.
- * @return A sign-preserving square root model with the input shape and dtype.
- */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_signed_sqrt(const float minimum_magnitude, const char* const name);
-/**
  * Natural logarithm of the input tensor.
  * @param name The unique name of the model.
  * @return A model that can be applied with one input, and generate output that is the natural logarithm of the input.
@@ -5028,23 +4868,17 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_cos(const char* const name);
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_walsh_hadamard_transform(const float scale, const char* const name);
 /**
- * Hyper-connection split, fused pre-weighted residual reduction, expansion, or fused mix.
+ * Hyper-connection split, fused pre-weighted residual reduction, or expansion.
  * Split produces pre weights, post weights and combination weights. Split-weighted-sum produces post weights,
  * combination weights and the pre-weighted residual. Expand computes post * block + transpose(combination) * residual.
- * Expand-sum takes an FP32 addend of the block's shape after the expansion inputs, and expands block + addend.
- * Mix takes the residual, the incoming pre-mix, the mixing projection, scale, base and an RMSNorm
- * scale. It RMS-normalizes the flattened residual before the projection, splits the result, and
- * returns pre, post and combination weights with the residual collapsed by the incoming pre-mix
- * and RMS-normalized.
  * @param count Number of hyper-connection streams.
  * @param sinkhorn_iterations Number of Sinkhorn normalization iterations.
  * @param epsilon Numerical epsilon used by the gates and Sinkhorn normalization.
- * @param norm_epsilon RMSNorm epsilon used by mix; ignored by the other operations.
- * @param operation 0 for split, 1 for split-weighted-sum, 2 for expand, 3 for mix, 4 for expand-sum, or 5 for mix collapsing with its own pre.
+ * @param operation 0 for split, 1 for split-weighted-sum, or 2 for expand.
  * @param name The unique name of the model.
- * @return A model that accepts three, four, five or six inputs and generates one, three or four outputs.
+ * @return A model that accepts three or four inputs and generates one or three outputs.
  */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_hyper_connection(const int count, const int sinkhorn_iterations, const float epsilon, const float norm_epsilon, const int operation, const char* const name);
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_hyper_connection(const int count, const int sinkhorn_iterations, const float epsilon, const int operation, const char* const name);
 /**
  * Rotate the last dimension of the input tensor by half.
  * @param name The unique name of the model.
@@ -5052,66 +4886,13 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_hyper_connection(const int count, co
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rotate_half(const char* const name);
 /**
- * A message gated into a state: the mix is down [RMSNorm(state), RMSNorm(message)]^T (norms without
- * scales), forget = tanh(mix forget^T), gain = tanh(mix gain^T), and the output is
- * state - forget * state + gain * message. Inputs are the state [..., C] and the message [..., C];
- * the output has the state's shape. The model owns the down projection [R, 2C] and the forget and
- * gain projections [C, R], in that order, which may be read 8-bit rowwise. On Metal, C is a
- * multiple of 4 and R a multiple of 4 up to 256.
- * @param rank The mix width R.
- * @param epsilon The epsilon of the RMS normalizations.
- * @param is_trainable Whether the projections are trainable.
- * @param name The unique name of the model.
- * @return A model that is applied with two inputs and generates the gated state.
- */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_message_gate(const int rank, const float epsilon, const int is_trainable, const char* const name);
-/**
- * A depthwise causal convolution along the token axis that carries its previous rows, as the short
- * convolution before linear attention. Inputs are x [B, T, C] and the previous kernel_size - 1 rows
- * of x [B, kernel_size - 1, C]; outputs are y [B, T, C], optionally SiLU, and the next rows
- * [B, kernel_size - 1 + state_checkpoint_count, C], the last rows of the previous rows followed by x.
- * The model owns its weights [C, 1, kernel_size, 1]. With dynamic weights, a third input [B, T, groups, kernel_size]
- * holds per-token dynamic weights, which each token adds to the weights of the channels in each of its groups.
- * @param kernel_size The number of taps, at least 2.
- * @param silu If 1, apply SiLU to the output.
- * @param state_checkpoint_count Number of extra next rows, so the rows before each of the last tokens are kept too.
- * @param has_dynamic_weights If 1, the per-token dynamic weights are the third input.
- * @param is_trainable Whether the weights are trainable.
- * @param name The unique name of the model.
- * @return A model that is applied with two or three inputs and generates two outputs.
- */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_causal_convolution(const int kernel_size, const int silu, const int state_checkpoint_count, const int has_dynamic_weights, const int is_trainable, const char* const name);
-/**
- * An attention residual: each output is, for one learned query, a softmax mixture of the
- * RMS-normalized states, scored by the query's dot product with them. Inputs are the block states
- * [n, ..., C] and the partial state [..., C], which is the last state; there is an output [..., C]
- * for each query. The model owns its queries [queries, C]. On Metal, there may be up to 16 states,
- * the partial state included, and up to 4 queries.
- * @param queries The number of queries, and of outputs.
- * @param epsilon The epsilon of the RMS normalization of each state.
- * @param scale The scale applied to the dot products of the queries and the normalized states.
- * @param is_trainable Whether the queries are trainable.
- * @param name The unique name of the model.
- * @return A model that is applied with two inputs and generates an output for each query.
- */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_attention_residual(const int queries, const float epsilon, const float scale, const int is_trainable, const char* const name);
-/**
  * Apply the gated delta recurrent update.
  * Inputs are (q, k, v, decay / log_decay, beta, state_in), and outputs are (y, state_out).
- * decay / log_decay is either [B, T, Hv] (one gate per head) or [B, T, Hv, Dk] (one gate per key channel, as in Kimi Delta Attention).
- * q, k, v, the decay and beta may be views whose token rows are strided, such as slices of one projection.
- * With sigmoid_gate, two more inputs follow: the FP32 gate bias [Hv * Dk] and the FP32 per head gate scale [Hv].
  * @param log_decay If 1, the fourth input is log-decay and should be exponentiated. If 0, the fourth input is precomputed decay.
- * @param state_checkpoint_count Number of pre-final states to append after the final recurrent state.
- * @param qk_l2norm If 1, q and k are L2-normalized per head, and q is then scaled by q_scale.
- * @param q_scale Scale of the L2-normalized q.
- * @param sigmoid_gate If 1, the fourth input is a raw per key channel gate, and the log decay is gate_lower_bound * sigmoid(scale * (gate + bias)).
- * @param gate_lower_bound Lower bound of the sigmoid gate's log decay.
- * @param sigmoid_beta If 1, beta is sigmoid of the fifth input.
  * @param name The unique name of the model.
- * @return A model that can be applied with six (eight with sigmoid_gate) inputs and generates output plus updated recurrent state.
+ * @return A model that can be applied with six inputs and generates output plus updated recurrent state.
  */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_gated_delta(const int log_decay, const int state_checkpoint_count, const int qk_l2norm, const float q_scale, const int sigmoid_gate, const float gate_lower_bound, const int sigmoid_beta, const char* const name);
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_gated_delta(const int log_decay, const int state_checkpoint_count, const char* const name);
 /**
  * Multiply two input tensors together as if these are complex numbers.
  * @param conjugate Whether to conjugate the right-hand input before multiplication.
@@ -5226,14 +5007,6 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_reduce_norm2(const int* const axis, 
  * @return A max indices model.
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_argmax(const int axis, const char* const name);
-/**
- * A Gumbel argmax model, which samples indices by adding scaled Gumbel noise to the input before argmax.
- * @param axis The axis to be reduced.
- * @param scale The scale applied to the Gumbel noise (i.e. the sampling temperature). 0 makes it a plain argmax.
- * @param name The unique name of the model.
- * @return A sampled indices model.
- */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_gumbel_argmax(const int axis, const float scale, const char* const name);
 /**
  * A argmin model.
  * @param axis The axis to be reduced.
@@ -5377,7 +5150,7 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_replicated(ccv_cnnp_model_t* const m
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_all_to_all(const int count, const int axis, const char* const name);
 /**
  * Apply the scaled dot product attention to input. Accepting input in the form of (q, k, v)
- * or (q, k, v, attn_mask) if has_attn_mask is 1. If attention_sinks is 1, append the sink tensor to the input list: a scalar, one for each query head, or one for each query and head as [batch, R, Hq]. If relative_bias is 1, append the bias tensor after it.
+ * or (q, k, v, attn_mask) if has_attn_mask is 1. If attention_sinks is 1, append the sink tensor to the input list.
  * @param scale The scale to be applied to the qk dot product.
  * @param is_causal Whether to apply is_causal mask to it. If both attn_mask and is_causal supplied, we will cut attn_mask to upper right triangle.
  * @param has_attn_mask Whether the input would accept a 4th parameter the attention mask.
@@ -5385,17 +5158,15 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_all_to_all(const int count, const in
  * @param max_seqlen_q The maximum query sequence length for packed variable-length attention.
  * @param max_seqlen_kv The maximum key / value sequence length for packed variable-length attention.
  * @param flags Which precision is preferred for the attention computation be run at (FP16 or FP32).
- * @param use_hadamard Request a fused Q/K Hadamard transform during supported NA INT8 forward attention. Other implementations and backward ignore this option.
  * @param attention_sinks Whether the input would accept an attention sink tensor.
  * @param sliding_window Causal sliding-window size, including the current token. 0 disables sliding-window attention.
- * @param relative_bias Whether the input would accept a relative-position bias tensor [batch, R, Hq, extent] after the sinks: the key d positions before a query's own, for 0 <= d < extent, adds the query's bias at d to its score.
  * @param fused_unify_head_weights Whether we also have unifying head weight fused into it. The output would be in shape of (N, S, H * Ev).
  * @param no_bias Whether we have bias or not for the unifying head output.
  * @param is_trainable Whether or not it is trainable (if weight / bias provided).
  * @param name The unique name of the model.
  * @return A model that can apply scaled dot product attention compute.
  */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_scaled_dot_product_attention(const float scale, const int is_causal, const int has_attn_mask, const int is_varlen, const int max_seqlen_q, const int max_seqlen_kv, const int flags, const int use_hadamard, const int attention_sinks, const int sliding_window, const int relative_bias, const int fused_unify_head_weights, const int no_bias, const int is_trainable, const char* const name);
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_scaled_dot_product_attention(const float scale, const int is_causal, const int has_attn_mask, const int is_varlen, const int max_seqlen_q, const int max_seqlen_kv, const int flags, const int attention_sinks, const int sliding_window, const int fused_unify_head_weights, const int no_bias, const int is_trainable, const char* const name);
 /**
  * The function prototype to call during the model execution at this position.
  */
@@ -5457,59 +5228,28 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_unique_consecutive(const int bincoun
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_scatter_add(const int bincount, const int count_per_output, const char* const name);
 /**
- * A segmented dense layer model. The stateful form takes activation, indices and counts.
- * The functional form additionally takes weights and, unless no_bias is set, bias.
+ * A segmented dense layer model. Note that the input would be activation, indices and count.
  * @param segments / experts How many segments in this layer.
  * @param count The output dimension.
  * @param no_bias Whether has a bias term or not.
  * @param flags The flags to disable / enable certain features.
- * @param functional If non-zero, the model owns no parameters and takes weight and optional bias tensors as inputs.
- * @param shared_expert Also take a shared expert's activation after the counts and return its
- *        projection, count outputs over its own activation's width, as a second output. The model
- *        owns the shared expert's weights after its own (stateful form only). Decode can evaluate
- *        both in one dispatch.
  * @param is_trainable Whether the parameters of this model can be trained.
  * @param name The unique name of the model.
  * @return A segmented dense layer model.
  */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_segmented_dense(const int segments, const int count, const int no_bias, const int flags, const int functional, const int shared_expert, const int is_trainable, const char* const name);
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_segmented_dense(const int segments, const int count, const int no_bias, const int flags, const int is_trainable, const char* const name);
 /**
- * A gate/up projection followed by optionally clamped or soft-capped SwiGLU.
- * @param count The intermediate output width.
- * @param clamp If positive, clamp the up projection symmetrically and gate projection from above.
- * @param gate_soft_cap If positive, the gate's linear factor is gate_soft_cap * tanh(gate / gate_soft_cap), while the sigmoid reads the gate itself.
- * @param up_soft_cap If positive, the up projection is up_soft_cap * tanh(up / up_soft_cap).
- * @param is_trainable Whether the parameters of this model can be trained.
- * @param name The unique name of the model.
- * @return A SwiGLU layer model owning gate and up weights.
- */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_swiglu(const int count, const float clamp, const float gate_soft_cap, const float up_soft_cap, const int is_trainable, const char* const name);
-/**
- * A segmented expert gate/up projection followed by row-weighted, optionally clamped or soft-capped SwiGLU.
- * The stateful form takes grouped activation rows, active expert IDs, row counts, and route weights.
- * The functional form takes gate and up weights before the route weights.
+ * A segmented expert gate/up projection followed by row-weighted, optionally clamped SwiGLU.
+ * The model takes grouped activation rows, active expert IDs, row counts, and route weights.
  * A single activation row is broadcast across all routed rows.
  * @param segments How many expert segments are in each weight table.
  * @param count The intermediate output width of each expert.
  * @param clamp If positive, clamp the up projection symmetrically and gate projection from above.
- * @param gate_soft_cap If positive, the gate's linear factor is gate_soft_cap * tanh(gate / gate_soft_cap), while the sigmoid reads the gate itself.
- * @param up_soft_cap If positive, the up projection is up_soft_cap * tanh(up / up_soft_cap).
- * @param functional If non-zero, the model owns no parameters and takes gate and up weight tensors as inputs.
- * @param shared_expert Also take a shared expert's activation after the route weights (followed by
- *        its gate and up weights with functional), and return its SwiGLU, clamped and soft-capped
- *        the same way, as a second output. Without functional, the model owns the shared expert's
- *        gate and up weights, count rows each. Decode can evaluate both in one dispatch.
  * @param is_trainable Whether the parameters of this model can be trained.
  * @param name The unique name of the model.
- * @return A segmented SwiGLU layer model.
+ * @return A segmented SwiGLU layer model owning gate and up expert weights.
  */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_segmented_swiglu(const int segments, const int count, const float clamp, const float gate_soft_cap, const float up_soft_cap, const int functional, const int shared_expert, const int is_trainable, const char* const name);
-/**
- * A unified gate / up / down MoE weights-streaming operation. Inputs are expert IDs,
- * counts, route weights, gate weights, up weights, and down weights. Outputs preserve
- * the routing tensors and expose three ephemeral staging handles.
- */
-CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_moe_weights_streaming(const int resident_slots, const int routing_width, const char* const name);
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_segmented_swiglu(const int segments, const int count, const float clamp, const int is_trainable, const char* const name);
 
 /** @} */
 

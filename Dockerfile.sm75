@@ -1,0 +1,6 @@
+# Draw Things gRPC server CLI with ccv SM75 fork build.
+# Based on the official runtime image (CUDA 12.8.1 + Swift), override the
+# gRPCServerCLI binary with our sm75-compatible build (fp16 fused flash-attn).
+FROM drawthingsai/draw-things-grpc-server-cli:v1.20260430.0
+COPY gRPCServerCLI /usr/local/bin/gRPCServerCLI
+RUN chmod 0755 /usr/local/bin/gRPCServerCLI

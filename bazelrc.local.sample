@@ -1,0 +1,32 @@
+build --action_env TF_NEED_CUDA="1"
+build --action_env TF_NEED_OPENCL="1"
+build --action_env TF_CUDA_CLANG="0"
+build --action_env HOST_CXX_COMPILER="/usr/bin/clang"
+build --action_env HOST_C_COMPILER="/usr/bin/clang"
+build --action_env CLANG_CUDA_COMPILER_PATH="/usr/bin/clang"
+build --action_env GCC_HOST_COMPILER_PATH="/usr/bin/clang"
+# rules_cuda crosstool/python scripts emit Syntax/Deprecation warnings on the
+# build box's python 3.12; those land on stderr and bazel's execute() treats any
+# stderr as failure. Route python through a -W-flag wrapper that keeps stderr clean.
+build --repo_env=PYTHON_BIN_PATH=/tmp/pywrap
+build --action_env=PYTHON_BIN_PATH=/tmp/pywrap
+# rules_swift locates swiftc via repository_ctx.which on the REPO PATH; make it visible.
+build --repo_env=PATH=/home/tom/bin:/home/tom/swift/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+build --action_env CUDA_TOOLKIT_PATH="/usr/local/cuda"
+build --action_env TF_CUDA_VERSION="13.1"
+build --action_env TF_CUDA_COMPUTE_CAPABILITIES="7.5,8.0,8.6"
+build --action_env COMPUTECPP_TOOLKIT_PATH="/usr/local/computecpp"
+build --action_env TMP="/tmp"
+build --action_env TF_CUDNN_VERSION="9"
+build --action_env CUDNN_INSTALL_PATH="/usr"
+build --action_env TF_NCCL_VERSION="2"
+build --action_env NCCL_INSTALL_PATH="/usr"
+
+build --config=clang
+build --config=cuda
+
+build --linkopt="-z nostart-stop-gc"
+build --host_linkopt="-z nostart-stop-gc"
+
+build --define=enable_sm75=true

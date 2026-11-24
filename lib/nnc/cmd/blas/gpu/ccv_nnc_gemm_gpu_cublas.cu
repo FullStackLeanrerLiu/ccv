@@ -162,6 +162,21 @@ static int _ccv_nnc_gemm_int8_min_tile(void)
 	return cached;
 }
 
+// Dynamic fallback threshold on M: the W8A8 path pays a fixed per-call cost
+// (decode K*N weights, quantize M*K activations) that only amortizes once M is
+// large enough; below it cuBLAS FP16 is strictly faster.  Kept env-tunable so it
+// can be calibrated per checkpoint family.
+static int _ccv_nnc_gemm_int8_min_m(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_INT8_MIN_M");
+		cached = v ? atoi(v) : 8;
+	}
+	return cached;
+}
+
 // Pass 1: per-row max |activation| (float bits are monotonically ordered for
 // non-negative floats, so atomicMax on __float_as_int(fabsf(v)) works, init 0).
 static __global__ void _ccv_nnc_gemm_i8_rowmax(const half* const __restrict__ a, const int rows, const int cols, int* const __restrict__ row_max_bits)
@@ -197,6 +212,110 @@ static __global__ void _ccv_nnc_gemm_i8_epilogue(const int* const __restrict__ c
 		if (bias)
 			v += __half2float(bias[i]);
 		out[o] = __float2half(v);
+	}
+}
+
+// Vectorized pass 1 (cols % 256 == 0, 16-byte aligned): one warp reduces 256
+// contiguous halves (8 halves / 16 B per lane) and issues a single atomicMax per
+// chunk instead of one per element.  On SM75 the scalar version was ~4096
+// contended atomics per row, which dominated the W8A8 path for M > 1k.
+static __global__ void _ccv_nnc_gemm_i8_rowmax_v(const __half* const __restrict__ a, const int rows, const int cols, int* const __restrict__ row_max_bits)
+{
+	const int lane = (int)(threadIdx.x & 31);
+	const int warps = (int)(blockDim.x >> 5);
+	const int chunks_per_row = cols >> 8;
+	const size_t chunks = (size_t)rows * chunks_per_row;
+	for (size_t c = (size_t)blockIdx.x * warps + (threadIdx.x >> 5); c < chunks; c += (size_t)gridDim.x * warps)
+	{
+		const int row = (int)(c / chunks_per_row);
+		const __half* const p = a + (size_t)row * (size_t)cols + (size_t)(c % chunks_per_row) * 256 + lane * 8;
+		const uint4 raw = *(const uint4*)p;
+		const __half2 h0 = *(__half2*)&raw.x;
+		const __half2 h1 = *(__half2*)&raw.y;
+		const __half2 h2 = *(__half2*)&raw.z;
+		const __half2 h3 = *(__half2*)&raw.w;
+		float a0 = fabsf(__half2float(__low2half(h0))), a1 = fabsf(__half2float(__high2half(h0)));
+		float a2 = fabsf(__half2float(__low2half(h1))), a3 = fabsf(__half2float(__high2half(h1)));
+		float a4 = fabsf(__half2float(__low2half(h2))), a5 = fabsf(__half2float(__high2half(h2)));
+		float a6 = fabsf(__half2float(__low2half(h3))), a7 = fabsf(__half2float(__high2half(h3)));
+		int m = __float_as_int(fmaxf(fmaxf(fmaxf(a0, a1), fmaxf(a2, a3)), fmaxf(fmaxf(a4, a5), fmaxf(a6, a7))));
+		#pragma unroll
+		for (int off = 16; off; off >>= 1)
+			m = max(m, __shfl_down_sync(0xffffffff, m, off));
+		if (lane == 0 && m > 0)
+			atomicMax(&row_max_bits[row], m);
+	}
+}
+
+// Vectorized pass 2 counterpart: 8 halves in, 8 INT8 out (one 16 B load and one
+// 8 B store per lane), scale written once per row by chunk 0.
+static __global__ void _ccv_nnc_gemm_i8_rowwrite_v(const __half* const __restrict__ a, const int rows, const int cols, const int* const __restrict__ row_max_bits, int8_t* const __restrict__ a_q, __half* const __restrict__ a_scale)
+{
+	const int lane = (int)(threadIdx.x & 31);
+	const int warps = (int)(blockDim.x >> 5);
+	const int chunks_per_row = cols >> 8;
+	const size_t chunks = (size_t)rows * chunks_per_row;
+	for (size_t c = (size_t)blockIdx.x * warps + (threadIdx.x >> 5); c < chunks; c += (size_t)gridDim.x * warps)
+	{
+		const int row = (int)(c / chunks_per_row);
+		const float m = __int_as_float(row_max_bits[row]);
+		const float inv = m > 0.f ? (127.f / m) : 1.f;
+		const size_t off = (size_t)row * (size_t)cols + (size_t)(c % chunks_per_row) * 256 + (size_t)lane * 8;
+		const uint4 raw = *(const uint4*)(a + off);
+		const __half2 h0 = *(__half2*)&raw.x, h1 = *(__half2*)&raw.y, h2 = *(__half2*)&raw.z, h3 = *(__half2*)&raw.w;
+		char o[8];
+		float v;
+		v = __half2float(__low2half(h0));  o[0] = (char)__float2int_rn(v * inv);
+		v = __half2float(__high2half(h0)); o[1] = (char)__float2int_rn(v * inv);
+		v = __half2float(__low2half(h1));  o[2] = (char)__float2int_rn(v * inv);
+		v = __half2float(__high2half(h1)); o[3] = (char)__float2int_rn(v * inv);
+		v = __half2float(__low2half(h2));  o[4] = (char)__float2int_rn(v * inv);
+		v = __half2float(__high2half(h2)); o[5] = (char)__float2int_rn(v * inv);
+		v = __half2float(__low2half(h3));  o[6] = (char)__float2int_rn(v * inv);
+		v = __half2float(__high2half(h3)); o[7] = (char)__float2int_rn(v * inv);
+		*(long long*)(a_q + off) = *(const long long*)o;
+		if (lane == 0 && c % chunks_per_row == 0)
+			a_scale[row] = __float2half(m > 0.f ? (m * (1.f / 127.f)) : 1.f);
+	}
+}
+
+// Vectorized epilogue (cols % 8 == 0): 8 INT32 in (2 x 16 B) and 8 halves out
+// (1 x 16 B) per thread, so the M*N traffic is full-width instead of scalar.
+static __global__ void _ccv_nnc_gemm_i8_epilogue_v(const int* const __restrict__ c_i32, const __half* const __restrict__ a_scale, const __half* const __restrict__ w_scale, const __half* const __restrict__ bias, const int rows, const int cols, __half* const __restrict__ out)
+{
+	const int chunks_per_row = cols >> 3;
+	const size_t chunks = (size_t)rows * chunks_per_row;
+	for (size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x; c < chunks; c += (size_t)gridDim.x * blockDim.x)
+	{
+		const int row = (int)(c / chunks_per_row);
+		const int col0 = (int)(c % chunks_per_row) * 8;
+		const int* const ci = c_i32 + (size_t)row * (size_t)cols + col0;
+		const uint4 r0 = *(const uint4*)ci;
+		const uint4 r1 = *(const uint4*)(ci + 4);
+		const __half* const w = w_scale + col0;
+		const uint4 ws = *(const uint4*)w;
+		const float as = __half2float(a_scale[row]);
+		const __half2 w0 = *(__half2*)&ws.x, w1 = *(__half2*)&ws.y, w2 = *(__half2*)&ws.z, w3 = *(__half2*)&ws.w;
+		__half2 o[4];
+		float s0 = as * __half2float(__low2half(w0)), s1 = as * __half2float(__high2half(w0));
+		float s2 = as * __half2float(__low2half(w1)), s3 = as * __half2float(__high2half(w1));
+		float s4 = as * __half2float(__low2half(w2)), s5 = as * __half2float(__high2half(w2));
+		float s6 = as * __half2float(__low2half(w3)), s7 = as * __half2float(__high2half(w3));
+		o[0] = __floats2half2_rn((float)(int)r0.x * s0, (float)(int)r0.y * s1);
+		o[1] = __floats2half2_rn((float)(int)r0.z * s2, (float)(int)r0.w * s3);
+		o[2] = __floats2half2_rn((float)(int)r1.x * s4, (float)(int)r1.y * s5);
+		o[3] = __floats2half2_rn((float)(int)r1.z * s6, (float)(int)r1.w * s7);
+		if (bias)
+		{
+			const uint4 bs = *(const uint4*)(bias + col0);
+			const __half2 b0 = *(__half2*)&bs.x, b1 = *(__half2*)&bs.y, b2 = *(__half2*)&bs.z, b3 = *(__half2*)&bs.w;
+			o[0] = __hadd2(o[0], b0);
+			o[1] = __hadd2(o[1], b1);
+			o[2] = __hadd2(o[2], b2);
+			o[3] = __hadd2(o[3], b3);
+		}
+		__half2* const dst = (__half2*)(out + (size_t)row * (size_t)cols + col0);
+		dst[0] = o[0]; dst[1] = o[1]; dst[2] = o[2]; dst[3] = o[3];
 	}
 }
 
@@ -405,7 +524,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		// CUBLAS_COMPUTE_32I requires lda/ldb/ldc (the leading dimensions, in
 		// elements) to be multiples of 4: lda_inc = K or N, ldb_inc = K, ldc = N.
 		(a_cols % 4 == 0) && (b_cols % 4 == 0) &&
-		b_rows >= 8 && (uint64_t)a_cols * w_cols >= (uint64_t)_ccv_nnc_gemm_int8_min_tile();
+		b_rows >= _ccv_nnc_gemm_int8_min_m() && (uint64_t)a_cols * w_cols >= (uint64_t)_ccv_nnc_gemm_int8_min_tile();
 	if (use_int8_gemm)
 	{
 		cudaStream_t stream = ccv_nnc_stream_context_get_stream(stream_context);
@@ -469,8 +588,18 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 						goto int8_fallback;
 				} else {
 					CUDA_ENFORCE(cudaMemsetAsync(row_max, 0, (size_t)a_rows * sizeof(int), stream));
-					_ccv_nnc_gemm_i8_rowmax<<<CUDA_GET_BLOCKS(a_count), CUDA_NUM_THREADS, 0, stream>>>(a_src, a_rows, a_cols, row_max);
-					_ccv_nnc_gemm_i8_rowwrite<<<CUDA_GET_BLOCKS(a_count), CUDA_NUM_THREADS, 0, stream>>>(a_src, a_rows, a_cols, row_max, a_i8, a_scale);
+					// Vectorized when the row length is a multiple of 256 and both the
+					// source and the INT8 destination are 16-byte aligned.
+					const int vec_ok = (a_cols % 256 == 0) && (((size_t)a_src & 15) == 0) && (((size_t)a_i8 & 15) == 0);
+					if (vec_ok)
+					{
+						const int chunks = (a_rows * (a_cols >> 8) + 7) / 8;
+						_ccv_nnc_gemm_i8_rowmax_v<<<chunks < 65535 ? chunks : 65535, 256, 0, stream>>>(a_src, a_rows, a_cols, row_max);
+						_ccv_nnc_gemm_i8_rowwrite_v<<<chunks < 65535 ? chunks : 65535, 256, 0, stream>>>(a_src, a_rows, a_cols, row_max, a_i8, a_scale);
+					} else {
+						_ccv_nnc_gemm_i8_rowmax<<<CUDA_GET_BLOCKS(a_count), CUDA_NUM_THREADS, 0, stream>>>(a_src, a_rows, a_cols, row_max);
+						_ccv_nnc_gemm_i8_rowwrite<<<CUDA_GET_BLOCKS(a_count), CUDA_NUM_THREADS, 0, stream>>>(a_src, a_rows, a_cols, row_max, a_i8, a_scale);
+					}
 				}
 			}
 			cublasHandle_t cublas = ccv_nnc_stream_context_get_cublas(stream_context);
@@ -479,7 +608,18 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			static const int zero_i32 = 0;
 			if (!(s_skip_mask & 8))
 				CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, b_cols, b_rows, a_cols, &one_i32, w_i8, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, b_rows_inc, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-			_ccv_nnc_gemm_i8_epilogue<<<CUDA_GET_BLOCKS(b_count), CUDA_NUM_THREADS, 0, stream>>>(c_i32, a_scale, w_scale, bias ? (const __half*)bias->data.f16 : 0, b_rows, b_cols, (__half*)b->data.f16);
+			{
+				const __half* const bias_f16 = bias ? (const __half*)bias->data.f16 : 0;
+				const int epi_vec = (b_cols % 8 == 0) && (((size_t)c_i32 & 15) == 0) && (((size_t)w_scale & 15) == 0) &&
+					(((size_t)bias_f16 & 15) == 0 || bias_f16 == 0) && (((size_t)b->data.f16 & 15) == 0);
+				if (epi_vec)
+				{
+					const int chunks = (int)((b_count >> 3) + 255) / 256;
+					_ccv_nnc_gemm_i8_epilogue_v<<<chunks < 65535 ? chunks : 65535, 256, 0, stream>>>(c_i32, a_scale, w_scale, bias_f16, b_rows, b_cols, (__half*)b->data.f16);
+				} else {
+					_ccv_nnc_gemm_i8_epilogue<<<CUDA_GET_BLOCKS(b_count), CUDA_NUM_THREADS, 0, stream>>>(c_i32, a_scale, w_scale, bias_f16, b_rows, b_cols, (__half*)b->data.f16);
+				}
+			}
 			if (diag8)
 			{
 				const cudaError_t e = cudaDeviceSynchronize();

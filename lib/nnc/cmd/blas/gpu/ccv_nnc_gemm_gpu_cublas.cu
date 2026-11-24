@@ -306,7 +306,7 @@ static void _ccv_nnc_int8_cache_commit(void)
 		_ccv_nnc_int8_cache_state.entries[_ccv_nnc_int8_cache_state.n - 1].valid = 1;
 }
 
-// Dynamic fallback threshold on M// Dynamic fallback threshold on M: the W8A8 path pays a fixed per-call cost
+// Dynamic fallback threshold on M:  the W8A8 path pays a fixed per-call cost
 // (decode K*N weights, quantize M*K activations) that only amortizes once M is
 // large enough; below it cuBLAS FP16 is strictly faster.  Kept env-tunable so it
 // can be calibrated per checkpoint family.
@@ -724,7 +724,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		if (!(s_skip_mask & 1))
 		{
 			uintptr_t w_key = (uintptr_t)w->data.u8;
-			if (_ccv_nnc_gemm_int8_cache_lookup(w_key, w_count, w_params.reserved, w_row_len, w_subtype, transpose_w, (void**)&w_i8, (void**)&w_scale))
+			if (_ccv_nnc_int8_cache_lookup(w_key, w_count, w_params.reserved, w_row_len, w_subtype, transpose_w, (void**)&w_i8, (void**)&w_scale))
 				cache_hit = 1;
 			else if (_ccv_nnc_int8_cache_reserve(w_key, w_count, w_params.reserved, w_row_len, w_subtype, transpose_w, w_scale_rows, (void**)&w_i8, (void**)&w_scale))
 				cache_reserved = 1;

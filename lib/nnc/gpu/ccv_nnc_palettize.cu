@@ -2044,6 +2044,35 @@ __global__ void _ccv_nnc_qx_int8_col_max(const uint8_t* const a, const size_t co
 	}
 }
 
+// Fast pass 1 for the palette codecs: a block's FP16 palette already bounds every
+// magnitude inside that block, so the row absmax can be reduced from the palettes
+// alone -- no payload scan, and one atomic per block instead of one per element.
+// One warp per weight block: lanes sweep the palette, warp-max, lane 0 atomically
+// updates the row max.  Only valid when blocks do not straddle rows.
+template<int QBITS>
+__global__ void _ccv_nnc_qx_int8_palette_max(const uint8_t* const a, const int number_in_blocks, const int blocks_per_row, const size_t block_count, int* const col_max_bits)
+{
+	const int palette_count = QBITS == 6 ? 64 : 256;
+	const int index_bytes = QBITS == 6 ? (number_in_blocks / 4) * 3 : number_in_blocks;
+	const size_t block_stride = (size_t)sizeof(__half) * palette_count + (size_t)index_bytes;
+	const int warps_per_block = (int)(blockDim.x >> 5);
+	const int lane = (int)(threadIdx.x & 31);
+	const int warp = (int)(threadIdx.x >> 5);
+	for (size_t b = (size_t)blockIdx.x * warps_per_block + warp; b < block_count; b += (size_t)gridDim.x * warps_per_block) {
+		const __half* const palette = (const __half*)(a + block_stride * b);
+		int m = 0;
+		for (int i = lane; i < palette_count; i += 32) {
+			const int bits = __float_as_int(fabsf(__half2float(palette[i])));
+			m = max(m, bits);
+		}
+		for (int off = 16; off; off >>= 1)
+			m = max(m, __shfl_down_sync(0xffffffff, m, off));
+		m = __shfl_sync(0xffffffff, m, 0);
+		if (lane == 0 && m > 0)
+			atomicMax(&col_max_bits[(int)(b / (size_t)blocks_per_row)], m);
+	}
+}
+
 template<int QBITS>
 __global__ void _ccv_nnc_qx_int8_col_write(const uint8_t* const a, const size_t count, const size_t row_len, const bool scale_along_rows, const int number_in_blocks, const int* const col_max_bits, int8_t* const out, __half* const out_scale)
 {
@@ -2099,11 +2128,27 @@ int ccv_nnc_compat_decode_qx_int8_colwise(const void* input, const ccv_nnc_tenso
 	cudaStream_t stream = ccv_nnc_stream_context_get_stream(stream_context);
 	int* const col_max_bits = (int*)ccv_nnc_stream_context_get_workspace(stream_context, col_count * sizeof(int), CCV_TENSOR_GPU_MEMORY);
 	CUDA_ENFORCE(cudaMemsetAsync(col_max_bits, 0, col_count * sizeof(int), stream));
+	// When a block never straddles a row, the row absmax can be reduced straight
+	// from the per-block palettes (exact, O(palette) instead of O(payload)).
+	const int blocks_per_row = (number_in_blocks > 0 && (size_t)row_len % (size_t)number_in_blocks == 0) ? (int)((size_t)row_len / (size_t)number_in_blocks) : 0;
+	const size_t block_count = (size_t)count / (size_t)number_in_blocks;
+	const int threads = 256;
+	const int warps_per_cuda_block = threads / 32;
+	const int grid = (int)((block_count + warps_per_cuda_block - 1) / warps_per_cuda_block < 65535 ? (block_count + warps_per_cuda_block - 1) / warps_per_cuda_block : 65535);
+	const bool fast_max = scale_along_rows && blocks_per_row > 0 && block_count > 0;
+	if (getenv("CCV_GEMM_INT8_DIAG"))
+		fprintf(stderr, "[QX-I8] count=%zu blocks=%zu per_row=%d fast_max=%d\n", count, block_count, blocks_per_row, (int)fast_max);
 	if (qbits == 6) {
-		_ccv_nnc_qx_int8_col_max<6><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits);
+		if (fast_max)
+			_ccv_nnc_qx_int8_palette_max<6><<<grid, threads, 0, stream>>>((const uint8_t*)input, number_in_blocks, blocks_per_row, block_count, col_max_bits);
+		else
+			_ccv_nnc_qx_int8_col_max<6><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits);
 		_ccv_nnc_qx_int8_col_write<6><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
 	} else {
-		_ccv_nnc_qx_int8_col_max<8><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits);
+		if (fast_max)
+			_ccv_nnc_qx_int8_palette_max<8><<<grid, threads, 0, stream>>>((const uint8_t*)input, number_in_blocks, blocks_per_row, block_count, col_max_bits);
+		else
+			_ccv_nnc_qx_int8_col_max<8><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits);
 		_ccv_nnc_qx_int8_col_write<8><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
 	}
 	return 0;

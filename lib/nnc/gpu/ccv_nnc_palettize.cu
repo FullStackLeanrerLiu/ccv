@@ -2050,7 +2050,7 @@ __global__ void _ccv_nnc_qx_int8_col_max(const uint8_t* const a, const size_t co
 // One warp per weight block: lanes sweep the palette, warp-max, lane 0 atomically
 // updates the row max.  Only valid when blocks do not straddle rows.
 template<int QBITS>
-__global__ void _ccv_nnc_qx_int8_palette_max(const uint8_t* const a, const int number_in_blocks, const int blocks_per_row, const size_t block_count, int* const col_max_bits)
+__global__ void _ccv_nnc_qx_int8_palette_max(const uint8_t* const a, const int number_in_blocks, const size_t row_len, const size_t block_count, int* const col_max_bits)
 {
 	const int palette_count = QBITS == 6 ? 64 : 256;
 	const int index_bytes = QBITS == 6 ? (number_in_blocks / 4) * 3 : number_in_blocks;
@@ -2068,13 +2068,31 @@ __global__ void _ccv_nnc_qx_int8_palette_max(const uint8_t* const a, const int n
 		for (int off = 16; off; off >>= 1)
 			m = max(m, __shfl_down_sync(0xffffffff, m, off));
 		m = __shfl_sync(0xffffffff, m, 0);
-		if (lane == 0 && m > 0)
-			atomicMax(&col_max_bits[(int)(b / (size_t)blocks_per_row)], m);
+		if (lane != 0 || m <= 0)
+			continue;
+		// Palette blocks are not row aligned in these checkpoints (block size can
+		// exceed the row length), so a block may straddle up to two rows.  Using the
+		// block max for every row it touches is a slight over-estimate, which only
+		// costs a little INT8 resolution -- never overflow, never wrong scaling.
+		const size_t first = b * (size_t)number_in_blocks;
+		const size_t last = first + (size_t)number_in_blocks - 1;
+		const int row0 = (int)(first / row_len), row1 = (int)(last / row_len);
+		for (int r = row0; r <= row1; ++r)
+			atomicMax(&col_max_bits[r], m);
+	}
+}
+
+// Per-row FP16 scale from the reduced maxima: one thread per output feature.
+__global__ void _ccv_nnc_qx_int8_write_scale(const int rows, const int* const col_max_bits, __half* const out_scale)
+{
+	CUDA_1D_KERNEL_LOOP(i, rows) {
+		const float m = __int_as_float(col_max_bits[i]);
+		out_scale[i] = __float2half(m > 0.f ? (m * (1.f / 127.f)) : 1.f);
 	}
 }
 
 template<int QBITS>
-__global__ void _ccv_nnc_qx_int8_block_write(const uint8_t* const a, const int number_in_blocks, const int blocks_per_row, const size_t block_count, const int* const col_max_bits, int8_t* const out, __half* const out_scale)
+__global__ void _ccv_nnc_qx_int8_block_write(const uint8_t* const a, const int number_in_blocks, const size_t row_len, const size_t block_count, const int* const col_max_bits, int8_t* const out)
 {
 	const int palette_count = QBITS == 6 ? 64 : 256;
 	const int index_bytes = QBITS == 6 ? (number_in_blocks / 4) * 3 : number_in_blocks;
@@ -2083,19 +2101,15 @@ __global__ void _ccv_nnc_qx_int8_block_write(const uint8_t* const a, const int n
 	const int lane = (int)(threadIdx.x & 31);
 	const int warp = (int)(threadIdx.x >> 5);
 	extern __shared__ __half smem_palette[];
-	__half* const palette = smem_palette + (size_t)warp * palette_count;
+	__half* const palette = smem_palette + (size_t)warp * 256;
 	for (size_t b = (size_t)blockIdx.x * warps_per_block + warp; b < block_count; b += (size_t)gridDim.x * warps_per_block) {
 		const uint8_t* const base = a + block_stride * b;
 		const __half* const src_palette = (const __half*)base;
 		for (int i = lane; i < palette_count; i += 32)
 			palette[i] = src_palette[i];
 		__syncwarp();
-		const int row = (int)(b / (size_t)blocks_per_row);
-		const float m = __int_as_float(col_max_bits[row]);
-		const float inv = m > 0.f ? (127.f / m) : 1.f;
-		int8_t* const dst = out + (size_t)b * number_in_blocks;
-		if (lane == 0 && ((int)(b % (size_t)blocks_per_row)) == 0)
-			out_scale[row] = __float2half(m > 0.f ? (m * (1.f / 127.f)) : 1.f);
+		const size_t block_base = b * (size_t)number_in_blocks;
+		int8_t* const dst = out + block_base;
 		// 16 consecutive values per lane per iteration keeps the index read and the
 		// INT8 store on 16-byte boundaries (number_in_blocks is a multiple of 16).
 		const int stride = 16 * 32;
@@ -2131,10 +2145,28 @@ __global__ void _ccv_nnc_qx_int8_block_write(const uint8_t* const a, const int n
 				idx[14] = (int)((raw.w >> 16) & 0xff);
 				idx[15] = (int)((raw.w >> 24) & 0xff);
 			}
+			// Row of each value: palette blocks are not row aligned, so a 16-value
+			// chunk can straddle a row boundary (at most once).
+			const size_t off = block_base + (size_t)j;
+			const int row0 = (int)(off / row_len);
+			const int row1 = (int)((off + 15) / row_len);
+			float inv0 = 127.f / __int_as_float(col_max_bits[row0]);
+			float inv1 = inv0;
+			if (row1 != row0)
+				inv1 = 127.f / __int_as_float(col_max_bits[row1]);
 			int8_t o[16];
-			#pragma unroll
-			for (int t = 0; t < 16; ++t)
-				o[t] = (int8_t)__float2int_rn(__half2float(palette[idx[t]]) * inv);
+			if (row0 == row1) {
+				#pragma unroll
+				for (int t = 0; t < 16; ++t)
+					o[t] = (int8_t)__float2int_rn(__half2float(palette[idx[t]]) * inv0);
+			} else {
+				#pragma unroll
+				for (int t = 0; t < 16; ++t) {
+					const size_t o2 = off + (size_t)t;
+					const float inv = ((int)(o2 / row_len) == row0) ? inv0 : inv1;
+					o[t] = (int8_t)__float2int_rn(__half2float(palette[idx[t]]) * inv);
+				}
+			}
 			*(int4*)(dst + j) = *(const int4*)o;
 		}
 	}
@@ -2195,31 +2227,35 @@ int ccv_nnc_compat_decode_qx_int8_colwise(const void* input, const ccv_nnc_tenso
 	cudaStream_t stream = ccv_nnc_stream_context_get_stream(stream_context);
 	int* const col_max_bits = (int*)ccv_nnc_stream_context_get_workspace(stream_context, col_count * sizeof(int), CCV_TENSOR_GPU_MEMORY);
 	CUDA_ENFORCE(cudaMemsetAsync(col_max_bits, 0, col_count * sizeof(int), stream));
-	// When a block never straddles a row, the row absmax can be reduced straight
-	// from the per-block palettes (exact, O(palette) instead of O(payload)).
-	const int blocks_per_row = (number_in_blocks > 0 && (size_t)row_len % (size_t)number_in_blocks == 0) ? (int)((size_t)row_len / (size_t)number_in_blocks) : 0;
+	// Palette codecs: reduce the row absmax straight from the per-block palettes
+	// (exact bound, O(palette) not O(payload)), then fuse unpack + requant per
+	// block with the palette staged in shared memory.  Palette blocks are not row
+	// aligned, so both kernels handle up to two rows per block.
 	const size_t block_count = (size_t)count / (size_t)number_in_blocks;
 	const int threads = 256;
 	const int warps_per_cuda_block = threads / 32;
 	const int grid = (int)((block_count + warps_per_cuda_block - 1) / warps_per_cuda_block < 65535 ? (block_count + warps_per_cuda_block - 1) / warps_per_cuda_block : 65535);
-	const bool fast_max = scale_along_rows && blocks_per_row > 0 && block_count > 0;
+	const int q_bits = qbits;
+	const int palette_len = q_bits == 6 ? 64 : 256;
+	const size_t row_len_s = (size_t)row_len;
 	if (getenv("CCV_GEMM_INT8_DIAG"))
-		fprintf(stderr, "[QX-I8] count=%zu blocks=%zu per_row=%d fast_max=%d\n", count, block_count, blocks_per_row, (int)fast_max);
-	if (qbits == 6) {
-		if (fast_max) {
-			_ccv_nnc_qx_int8_palette_max<6><<<grid, threads, 0, stream>>>((const uint8_t*)input, number_in_blocks, blocks_per_row, block_count, col_max_bits);
-			_ccv_nnc_qx_int8_block_write<6><<<grid, threads, warps_per_cuda_block * 64 * sizeof(__half), stream>>>((const uint8_t*)input, number_in_blocks, blocks_per_row, block_count, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
+		fprintf(stderr, "[QX-I8] count=%zu blocks=%zu row_len=%zu scale_rows=%d\n", count, block_count, row_len_s, (int)scale_along_rows);
+	if (scale_along_rows) {
+		if (q_bits == 6) {
+			_ccv_nnc_qx_int8_palette_max<6><<<grid, threads, 0, stream>>>((const uint8_t*)input, number_in_blocks, row_len_s, block_count, col_max_bits);
+			_ccv_nnc_qx_int8_block_write<6><<<grid, threads, warps_per_cuda_block * 256 * sizeof(__half), stream>>>((const uint8_t*)input, number_in_blocks, row_len_s, block_count, col_max_bits, (int8_t*)output_i8);
 		} else {
-			_ccv_nnc_qx_int8_col_max<6><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits);
-			_ccv_nnc_qx_int8_col_write<6><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
+			_ccv_nnc_qx_int8_palette_max<8><<<grid, threads, 0, stream>>>((const uint8_t*)input, number_in_blocks, row_len_s, block_count, col_max_bits);
+			_ccv_nnc_qx_int8_block_write<8><<<grid, threads, warps_per_cuda_block * 256 * sizeof(__half), stream>>>((const uint8_t*)input, number_in_blocks, row_len_s, block_count, col_max_bits, (int8_t*)output_i8);
 		}
+		_ccv_nnc_qx_int8_write_scale<<<CUDA_GET_BLOCKS(col_count), CUDA_NUM_THREADS, 0, stream>>>(col_count, col_max_bits, (__half*)output_scale);
 	} else {
-		if (fast_max) {
-			_ccv_nnc_qx_int8_palette_max<8><<<grid, threads, 0, stream>>>((const uint8_t*)input, number_in_blocks, blocks_per_row, block_count, col_max_bits);
-			_ccv_nnc_qx_int8_block_write<8><<<grid, threads, warps_per_cuda_block * 256 * sizeof(__half), stream>>>((const uint8_t*)input, number_in_blocks, blocks_per_row, block_count, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
+		if (q_bits == 6) {
+			_ccv_nnc_qx_int8_col_max<6><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len_s, scale_along_rows, number_in_blocks, col_max_bits);
+			_ccv_nnc_qx_int8_col_write<6><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len_s, scale_along_rows, number_in_blocks, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
 		} else {
-			_ccv_nnc_qx_int8_col_max<8><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits);
-			_ccv_nnc_qx_int8_col_write<8><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len, scale_along_rows, number_in_blocks, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
+			_ccv_nnc_qx_int8_col_max<8><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len_s, scale_along_rows, number_in_blocks, col_max_bits);
+			_ccv_nnc_qx_int8_col_write<8><<<CUDA_GET_BLOCKS(count), CUDA_NUM_THREADS, 0, stream>>>((const uint8_t*)input, count, row_len_s, scale_along_rows, number_in_blocks, col_max_bits, (int8_t*)output_i8, (__half*)output_scale);
 		}
 	}
 	return 0;

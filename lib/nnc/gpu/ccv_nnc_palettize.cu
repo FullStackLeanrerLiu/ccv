@@ -1206,10 +1206,9 @@ __device__ __forceinline__ float _ccv_nnc_hadamard_256_from_float<float>(const f
 // 3-7 are lane bits 0-4; reversing an H4 digit flips both of its bits. Blocks are
 // 256 elements apart, so every lane shares the input's alignment, given by aligned.
 template<typename NUM>
-static __device__ __forceinline__ void _ccv_nnc_hadamard_256_warp(const NUM* const input, NUM* const output, const int aligned)
+static __device__ __forceinline__ void _ccv_nnc_hadamard_256_regs(const NUM* const input, float* const v, const int aligned)
 {
 	const int lane = threadIdx.x & 31;
-	float v[8];
 	if (aligned)
 		_ccv_nnc_hadamard_256_load8(input + lane * 8, v);
 	else
@@ -1239,10 +1238,21 @@ static __device__ __forceinline__ void _ccv_nnc_hadamard_256_warp(const NUM* con
 			v[i] = s - 2 * __shfl_xor_sync(0xffffffff, v[i], mask * 3);
 		}
 	}
+#pragma unroll
+	for (int i = 0; i < 8; i++)
+		v[i] *= 0.0625f;
+}
+
+template<typename NUM>
+static __device__ __forceinline__ void _ccv_nnc_hadamard_256_warp(const NUM* const input, NUM* const output, const int aligned)
+{
+	const int lane = threadIdx.x & 31;
+	float v[8];
+	_ccv_nnc_hadamard_256_regs(input, v, aligned);
 	NUM values[8];
 #pragma unroll
 	for (int i = 0; i < 8; i++)
-		values[i] = _ccv_nnc_hadamard_256_from_float<NUM>(v[i] * 0.0625f);
+		values[i] = _ccv_nnc_hadamard_256_from_float<NUM>(v[i]);
 	_ccv_nnc_8i_rowwise_x_store8(output + lane * 8, values);
 }
 
@@ -1774,6 +1784,222 @@ void ccv_nnc_compat_decode_qx(const void* input, const ccv_nnc_tensor_param_t pa
 	} else {
 		assert(0);
 	}
+}
+
+// ---- W8A8 INT8 GEMM decode for 8i_rowwise_x (packed Q_K) weights ----
+//
+// Single pass: the packed codecs decode to integers times a per-row FP16 scale,
+// and every Q_K codec bounds |q| by a small constant (Q4_K 136, Q5_K 272,
+// Q6_K 130, Q3_K 136, Q2_K 192), so the integers can be requantized into INT8
+// with one fixed factor per codec -- no absmax scan, no atomics, no clipping.
+// w_scale[row] then absorbs qmax/127 and the GEMM epilogue reconstructs the
+// value exactly as before (up to the INT8 rounding, <= 0.5 * qmax/127 of one
+// codec step).
+//
+// The stored values are used as-is: when the codec carries
+// CCV_NNC_QX_8I_ROWWISE_HADAMARD_256 the stored matrix is W R with R256 =
+// H4^tensor4 / 16 (its own inverse), so the GEMM has to rotate the *activation*
+// instead of undoing the rotation here (ccv_nnc_compat_hadamard_256_f16).
+
+template<int FORMAT>
+static __device__ __forceinline__ int _ccv_nnc_8i_rowwise_x_int8_group_size(void)
+{
+	return (FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K) ? 8 : 16;
+}
+
+// One thread per value, one pass: requantize the packed integers with the fixed
+// per-codec factor. The Q_K codecs read their group header through a warp
+// broadcast (a warp covers two whole 16-value groups of one row), so the header
+// bits are fetched once per 32 values instead of once per value; IQ codecs are
+// not handled here (caller falls back to the FP16 decode).
+template<int FORMAT>
+static __global__ void _ccv_nnc_8i_rowwise_x_int8_row_pass(const size_t row_length, const size_t groups_per_row, const uint8_t* const input, const __half* const scales, const float int8_factor, int8_t* const output, __half* const output_scale, const float scale_factor)
+{
+	const int group_size = _ccv_nnc_8i_rowwise_x_int8_group_size<FORMAT>();
+	const int group_bits =
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 52 :
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q4_K ? 72 :
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q3_K ? 56 :
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q2_K ? 42 : 88;
+	const size_t row = blockIdx.y;
+	const size_t col = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+	if (col >= row_length)
+		return;
+	const size_t group = row * groups_per_row + col / group_size;
+	const _ccv_nnc_8i_rowwise_x_global_bits_t bits = {
+		input,
+		group * group_bits,
+	};
+	const int group_lane = col % group_size;
+	int q;
+	if (group_size == 16)
+	{
+		const unsigned int mask = __activemask();
+		const int warp_lane = threadIdx.x & 31;
+		q = _ccv_nnc_8i_rowwise_x_decode_q_k<FORMAT>(bits, group_lane, mask, warp_lane - group_lane);
+	} else {
+		q = _ccv_nnc_8i_rowwise_x_decode<FORMAT>(bits, group_lane);
+	}
+	const int v = __float2int_rn((float)q * int8_factor);
+	output[row * row_length + col] = (int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+	if (col == 0)
+		output_scale[row] = __float2half(__half2float(scales[row]) * scale_factor);
+}
+
+int ccv_nnc_compat_decode_8i_rowwise_x_int8_colwise(const void* const input, const ccv_nnc_tensor_param_t params, void* const output_i8, void* const output_scale, const size_t row_len, const int scale_along_rows, ccv_nnc_stream_context_t* const stream_context)
+{
+	if (CCV_GET_DATA_TYPE(params.datatype) != CCV_QX)
+		return -1;
+	if ((params.datatype & 0xf00) != CCV_NNC_QX_8I_ROWWISE_X)
+		return -1;
+	// The single-pass requantization keeps the per-row FP16 scale of the packed
+	// codec, so it only works when output features run along rows.
+	if (!scale_along_rows)
+		return -1;
+	const int format = params.reserved & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
+	const int group_size = ccv_nnc_8i_rowwise_x_group_size(params.reserved);
+	const int group_bits = ccv_nnc_8i_rowwise_x_group_bits(params.reserved);
+	if (group_size <= 0 || group_bits <= 0)
+		return -1;
+	float qmax;
+	switch (format)
+	{
+			case CCV_NNC_QX_8I_ROWWISE_Q5_K: qmax = 272.f; break;
+			case CCV_NNC_QX_8I_ROWWISE_Q6_K: qmax = 130.f; break;
+			case CCV_NNC_QX_8I_ROWWISE_Q4_K: qmax = 136.f; break;
+			case CCV_NNC_QX_8I_ROWWISE_Q3_K: qmax = 136.f; break;
+			case CCV_NNC_QX_8I_ROWWISE_Q2_K: qmax = 192.f; break;
+			default: return -1;  // IQ grid codecs need the two-pass path
+	}
+	const size_t count = ccv_nnc_tensor_count(params);
+	const size_t row_length = row_len;
+	if (row_length == 0 || count % row_length != 0 || row_length % group_size != 0)
+		return -1;
+	const size_t rows = count / row_length;
+	const size_t groups_per_row = row_length / group_size;
+	const size_t group_count = rows * groups_per_row;
+	const dim3 grid((row_length + 255) / 256, rows);
+	const size_t payload_size = (group_count * group_bits + 7) / 8;
+	const size_t scale_offset = (payload_size + 127) & ~(size_t)127;
+	const __half* const scales = (const __half*)((const unsigned char*)input + scale_offset);
+	const float int8_factor = 127.f / qmax;
+	const float scale_factor = qmax / 127.f;
+	const int diag = getenv("CCV_GEMM_INT8_DIAG") ? 1 : 0;
+	if (diag)
+		fprintf(stderr, "[INT8-X] format=0x%x rows=%zu row_len=%zu groups=%zu groups_per_row=%zu payload=%zu scale_off=%zu qmax=%.0f\n", format, rows, row_length, group_count, groups_per_row, payload_size, scale_offset, qmax);
+	cudaStream_t stream = ccv_nnc_stream_context_get_stream(stream_context);
+#define DISPATCH_ROW_FORMAT(case_format) \
+	case case_format: \
+		_ccv_nnc_8i_rowwise_x_int8_row_pass<case_format><<<grid, 256, 0, stream>>>(row_length, groups_per_row, (const uint8_t*)input, scales, int8_factor, (int8_t*)output_i8, (__half*)output_scale, scale_factor); \
+		if (diag) { cudaError_t e0 = cudaDeviceSynchronize(); fprintf(stderr, "[INT8-X] kernel: %s\n", cudaGetErrorString(e0)); } \
+		break
+	switch (format)
+	{
+		DISPATCH_ROW_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q5_K);
+		DISPATCH_ROW_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q6_K);
+		DISPATCH_ROW_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q4_K);
+		DISPATCH_ROW_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q3_K);
+		DISPATCH_ROW_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q2_K);
+		default:
+			return -1;
+	}
+#undef DISPATCH_ROW_FORMAT
+	return 0;
+}
+
+// W8A8 activation side for H256-packed weights: fold the R256 rotation into the
+// row quantization so the rotated copy never exists.  One warp handles one
+// 256-element block of one activation row; the absmax is reduced inside the
+// warp and lands in a single atomic per block per row.
+static __global__ void _ccv_nnc_h256_i8_rowmax(const __half* const __restrict__ input, const int rows, const int cols, int* const __restrict__ row_max_bits, const int aligned)
+{
+	const int warps = blockDim.x >> 5;
+	const int block = blockIdx.x * warps + (threadIdx.x >> 5);
+	if (block >= cols / 256)
+		return;
+	const int row = blockIdx.y;
+	float v[8];
+	_ccv_nnc_hadamard_256_regs(input + (size_t)row * cols + (size_t)block * 256, v, aligned);
+	float m = 0.f;
+#pragma unroll
+	for (int i = 0; i < 8; i++)
+		m = fmaxf(m, fabsf(v[i]));
+	m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 16));
+	m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 8));
+	m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 4));
+	m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
+	m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
+	if ((threadIdx.x & 31) == 0)
+		atomicMax(&row_max_bits[row], __float_as_int(m));
+}
+
+static __global__ void _ccv_nnc_h256_i8_rowwrite(const __half* const __restrict__ input, const int rows, const int cols, const int* const __restrict__ row_max_bits, int8_t* const __restrict__ a_q, __half* const __restrict__ a_scale, const int aligned)
+{
+	const int warps = blockDim.x >> 5;
+	const int lane = threadIdx.x & 31;
+	const int block = blockIdx.x * warps + (threadIdx.x >> 5);
+	if (block >= cols / 256)
+		return;
+	const int row = blockIdx.y;
+	float v[8];
+	_ccv_nnc_hadamard_256_regs(input + (size_t)row * cols + (size_t)block * 256, v, aligned);
+	const float m = __int_as_float(row_max_bits[row]);
+	const float inv = m > 0.f ? (127.f / m) : 1.f;
+	union {
+		int8_t b[8];
+		int2 v;
+	} q;
+#pragma unroll
+	for (int i = 0; i < 8; i++)
+	{
+		const int t = __float2int_rn(v[i] * inv);
+		q.b[i] = (int8_t)(t < -127 ? -127 : (t > 127 ? 127 : t));
+	}
+	*(int2*)(a_q + (size_t)row * cols + (size_t)block * 256 + lane * 8) = q.v;
+	if (lane == 0)
+		a_scale[row] = __float2half(m > 0.f ? (m * (1.f / 127.f)) : 1.f);
+}
+
+// Rotate + quantize the GEMM activation in two passes without materializing a
+// rotated copy. Returns 0 on success, nonzero if the layout is unsupported.
+int ccv_nnc_compat_quantize_i8_rows_h256(const void* const input, void* const output_i8, void* const output_scale, const int rows, const int cols, ccv_nnc_stream_context_t* const stream_context)
+{
+	if (rows <= 0 || cols <= 0 || (cols % 256) != 0 || (((size_t)output_i8 & 15) != 0))
+		return -1;
+	cudaStream_t stream = ccv_nnc_stream_context_get_stream(stream_context);
+	int* const row_max_bits = (int*)ccv_nnc_stream_context_get_workspace(stream_context, (size_t)rows * sizeof(int), CCV_TENSOR_GPU_MEMORY);
+	CUDA_ENFORCE(cudaMemsetAsync(row_max_bits, 0, (size_t)rows * sizeof(int), stream));
+	const int aligned = (((size_t)input & 15) == 0);
+	const int warps = 8;
+	const dim3 grid(((cols / 256) + warps - 1) / warps, rows);
+	_ccv_nnc_h256_i8_rowmax<<<grid, warps * 32, 0, stream>>>((const __half*)input, rows, cols, row_max_bits, aligned);
+	_ccv_nnc_h256_i8_rowwrite<<<grid, warps * 32, 0, stream>>>((const __half*)input, rows, cols, row_max_bits, (int8_t*)output_i8, (__half*)output_scale, aligned);
+	if (getenv("CCV_GEMM_INT8_DIAG"))
+	{
+		const cudaError_t e = cudaDeviceSynchronize();
+		fprintf(stderr, "[H256-Q] rows=%d cols=%d aligned=%d: %s\n", rows, cols, aligned, cudaGetErrorString(e));
+	}
+	return 0;
+}
+
+// Apply R256 (H4^tensor4 / 16) to every 256-element block of a contiguous FP16
+// buffer, e.g. GEMM activations against H256-packed (8i_rowwise_x) weights.
+// Row lengths must be multiples of 256 so blocks never straddle rows, and the
+// destination must be 16-byte aligned (one lane stores 8 halves at a time).
+int ccv_nnc_compat_hadamard_256_f16(const void* const input, void* const output, const size_t count, ccv_nnc_stream_context_t* const stream_context)
+{
+	if (count == 0 || count % 256 != 0 || (((size_t)output & 15) != 0))
+		return -1;
+	cudaStream_t stream = ccv_nnc_stream_context_get_stream(stream_context);
+	const size_t block_count = count / 256;
+	const int aligned = (((size_t)input & 15) == 0);
+	_ccv_nnc_hadamard_256<__half><<<(block_count + 7) / 8, 256, 0, stream>>>(block_count, (const __half*)input, (__half*)output, aligned);
+	if (getenv("CCV_GEMM_INT8_DIAG"))
+	{
+		const cudaError_t e = cudaDeviceSynchronize();
+		fprintf(stderr, "[H256] count=%zu blocks=%zu aligned=%d: %s\n", count, block_count, aligned, cudaGetErrorString(e));
+	}
+	return 0;
 }
 
 // ---- W8A8 INT8 GEMM decode: q6p/q8p palette -> int8 + per-column fp16 scale ----

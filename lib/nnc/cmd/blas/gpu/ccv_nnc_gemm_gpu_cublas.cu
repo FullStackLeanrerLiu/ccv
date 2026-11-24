@@ -386,9 +386,17 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	// is [out, in] row-major, so output features run along rows regardless of
 	// the GEMM's internal transpose flag.
 	const int w_subtype = CCV_GET_DATA_TYPE(w->info.datatype) == CCV_QX ? (w->info.datatype & 0xf00) : 0;
+	// 8i_rowwise_x (packed Q_K/IQ) weights can ride the same INT8 GEMM when the
+	// codec is H256-packed: the stored matrix is W R, so we only rotate the
+	// activation by R256 (its own inverse) and feed the stored values straight in.
+	const int w_packed = (w_subtype == CCV_NNC_QX_8I_ROWWISE_X);
+	const int w_h256 = w_packed && ((w->info.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) != 0);
 	const int use_int8_gemm = _ccv_nnc_gemm_int8_enabled() &&
 		a_datatype == CCV_16F && w_datatype == CCV_16F && b->info.datatype == CCV_16F &&
-		(w_subtype == 0x600 || w_subtype == 0x800) &&
+		(w_subtype == 0x600 || w_subtype == 0x800 || w_subtype == CCV_NNC_QX_8I_ROWWISE_X) &&
+		// H256 rotation works on 256-element blocks, so the packed row length must
+		// be a multiple of 256 (the codec already guarantees this).
+		(!w_h256 || (a_cols % 256) == 0) &&
 		!transpose_a && !is_downcast && !(cmd.info.blas.flags & CCV_NNC_ACCUMULATE_OUTPUT) &&
 		a_batch_size == 1 && w_batch_size == 1 && b_batch_size == 1 &&
 		ccv_nnc_tensor_nd(a->info.dim) <= 2 && ccv_nnc_tensor_nd(w->info.dim) == 2 && ccv_nnc_tensor_nd(b->info.dim) <= 2 &&
@@ -406,18 +414,22 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		const size_t b_count = (size_t)b_rows * b_cols; // M*N
 		// scratch layout: [cublas | a_i8(MK) | w_i8(KN) | c_i32(4MN) | a_scale(2M) | w_scale(2N) | row_max(4M)]
 		// each section is padded to a 4-byte boundary so the int32 buffers stay aligned.
+		// H256-packed weights need a rotated activation, but the rotation is folded into
+		// the INT8 quantization below, so no rotated FP16 copy is ever materialized.
+		const size_t a_rot_size = 0;
 		size_t scratch_off = cublas_size;
 		const size_t scratch_size = cublas_size +
-			((a_count + 3) & ~(size_t)3) + ((w_count + 3) & ~(size_t)3) +
+			(((a_count + 15) & ~(size_t)15) + 16) + ((w_count + 3) & ~(size_t)3) +
 			((b_count * 4 + 3) & ~(size_t)3) + ((a_rows * sizeof(__half) + 3) & ~(size_t)3) +
-			((w_cols * sizeof(__half) + 3) & ~(size_t)3) + ((a_rows * sizeof(int) + 3) & ~(size_t)3);
+			((w_cols * sizeof(__half) + 3) & ~(size_t)3) + ((a_rows * sizeof(int) + 3) & ~(size_t)3) + a_rot_size;
 		void* const scratch = ccv_nnc_stream_context_get_workspace(stream_context, scratch_size, CCV_TENSOR_GPU_MEMORY);
-		int8_t* const a_i8 = (int8_t*)((unsigned char*)scratch + scratch_off); scratch_off += (a_count + 3) & ~(size_t)3;
+		scratch_off = (scratch_off + 15) & ~(size_t)15;
+		int8_t* const a_i8 = (int8_t*)((unsigned char*)scratch + scratch_off); scratch_off += (a_count + 15) & ~(size_t)15;
 		int8_t* const w_i8 = (int8_t*)((unsigned char*)scratch + scratch_off); scratch_off += (w_count + 3) & ~(size_t)3;
 		int* const c_i32 = (int*)((unsigned char*)scratch + scratch_off); scratch_off += (b_count * 4 + 3) & ~(size_t)3;
 		__half* const a_scale = (__half*)((unsigned char*)scratch + scratch_off); scratch_off += (a_rows * sizeof(__half) + 3) & ~(size_t)3;
 		__half* const w_scale = (__half*)((unsigned char*)scratch + scratch_off); scratch_off += (w_cols * sizeof(__half) + 3) & ~(size_t)3;
-		int* const row_max = (int*)((unsigned char*)scratch + scratch_off);
+		int* const row_max = (int*)((unsigned char*)scratch + scratch_off); scratch_off += (a_rows * sizeof(int) + 3) & ~(size_t)3;
 		ccv_nnc_tensor_param_t w_params = w->info;
 		// Decode q6p/q8p palette weight straight to INT8 (1 byte/element) plus a
 		// per-output-feature FP16 scale.  The dense weight is [K(in), N(out)]
@@ -425,17 +437,54 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		// transa=OP_T (transpose_w=1); output features run along columns in the
 		// former and along rows in the latter, so scale_along_rows follows
 		// transpose_w.  row_len is the physical row width (dim[1]) either way.
-		if (ccv_nnc_compat_decode_qx_int8_colwise(w->data.u8, w_params, w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context) == 0)
+		const int diag8 = getenv("CCV_GEMM_INT8_DIAG") ? 1 : 0;
+		static int s_int8_seq = 0;
+		++s_int8_seq;
+		if (diag8)
+			fprintf(stderr, "[INT8-GEMM] #%d M=%d K=%d N=%d trw=%d packed=%d h256=%d wsub=0x%03x fmt=0x%x\n", s_int8_seq, b_rows, a_cols, b_cols, transpose_w, w_packed, w_h256, w_subtype, w_params.reserved);
+		// Experiment only: CCV_GEMM_INT8_SKIP is a bitmask (1 decode, 2 rotate,
+		// 4 activation quantize, 8 cublas) used to attribute the INT8 path's time.
+		static int s_skip_mask = -1;
+		if (s_skip_mask < 0)
 		{
-			CUDA_ENFORCE(cudaMemsetAsync(row_max, 0, (size_t)a_rows * sizeof(int), stream));
-			_ccv_nnc_gemm_i8_rowmax<<<CUDA_GET_BLOCKS(a_count), CUDA_NUM_THREADS, 0, stream>>>((const half*)a->data.f16, a_rows, a_cols, row_max);
-			_ccv_nnc_gemm_i8_rowwrite<<<CUDA_GET_BLOCKS(a_count), CUDA_NUM_THREADS, 0, stream>>>((const half*)a->data.f16, a_rows, a_cols, row_max, a_i8, a_scale);
+			const char* const m = getenv("CCV_GEMM_INT8_SKIP");
+			s_skip_mask = m ? atoi(m) : 0;
+		}
+		const int decoded = s_skip_mask & 1 ? 0 : (w_packed ?
+			ccv_nnc_compat_decode_8i_rowwise_x_int8_colwise(w->data.u8, w_params, w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context) :
+			ccv_nnc_compat_decode_qx_int8_colwise(w->data.u8, w_params, w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context));
+		const half* a_src = (const half*)a->data.f16;
+		int int8_ok = (decoded == 0);
+		if (diag8)
+			fprintf(stderr, "[INT8-GEMM] #%d decoded=%d\n", s_int8_seq, decoded);
+		if (int8_ok)
+		{
+			if (!(s_skip_mask & 4))
+			{
+				if (w_h256 && !(s_skip_mask & 2))
+				{
+					// Rotation folded into quantization: no rotated FP16 copy, no extra pass.
+					int8_ok = (ccv_nnc_compat_quantize_i8_rows_h256(a_src, a_i8, a_scale, a_rows, a_cols, stream_context) == 0);
+					if (!int8_ok)
+						goto int8_fallback;
+				} else {
+					CUDA_ENFORCE(cudaMemsetAsync(row_max, 0, (size_t)a_rows * sizeof(int), stream));
+					_ccv_nnc_gemm_i8_rowmax<<<CUDA_GET_BLOCKS(a_count), CUDA_NUM_THREADS, 0, stream>>>(a_src, a_rows, a_cols, row_max);
+					_ccv_nnc_gemm_i8_rowwrite<<<CUDA_GET_BLOCKS(a_count), CUDA_NUM_THREADS, 0, stream>>>(a_src, a_rows, a_cols, row_max, a_i8, a_scale);
+				}
+			}
 			cublasHandle_t cublas = ccv_nnc_stream_context_get_cublas(stream_context);
 			ccv_nnc_stream_context_set_cublas_workspace(cublas, stream_context, cublas_size);
 			static const int one_i32 = 1;
 			static const int zero_i32 = 0;
-			CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, b_cols, b_rows, a_cols, &one_i32, w_i8, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, b_rows_inc, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+			if (!(s_skip_mask & 8))
+				CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, b_cols, b_rows, a_cols, &one_i32, w_i8, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, b_rows_inc, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 			_ccv_nnc_gemm_i8_epilogue<<<CUDA_GET_BLOCKS(b_count), CUDA_NUM_THREADS, 0, stream>>>(c_i32, a_scale, w_scale, bias ? (const __half*)bias->data.f16 : 0, b_rows, b_cols, (__half*)b->data.f16);
+			if (diag8)
+			{
+				const cudaError_t e = cudaDeviceSynchronize();
+				fprintf(stderr, "[INT8-GEMM] #%d done: %s\n", s_int8_seq, cudaGetErrorString(e));
+			}
 			{
 				static int s_diag = 0;
 				static int s_diag_call = -1;
@@ -447,10 +496,11 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 					s_diag_call = v ? (atoi(v) != 0) : 0;
 				}
 				if (s_diag_call)
-					fprintf(stderr, "[GEMM-DIAG] INT8 GEMM: M=%d K=%d N=%d qbits=%d\n", b_rows, a_cols, b_cols, (w_params.datatype >> 8) & 0xf);
+					fprintf(stderr, "[GEMM-DIAG] INT8 GEMM: M=%d K=%d N=%d subtype=0x%03x format=0x%x h256=%d\n", b_rows, a_cols, b_cols, w_subtype, w_params.reserved, w_h256);
 			}
 			return CCV_NNC_EXEC_SUCCESS;
 		}
+int8_fallback:;
 		// decode returned nonzero (unexpected with the q6p/q8p gate) -> fall
 		// through to the regular FP16 decode path below.
 	}

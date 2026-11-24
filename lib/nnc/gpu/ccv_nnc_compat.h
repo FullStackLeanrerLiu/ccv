@@ -71,6 +71,14 @@ void ccv_nnc_compat_decode_qx(const void* input, const ccv_nnc_tensor_param_t pa
 // scale_along_rows). Returns 0 on success, nonzero if the format is not
 // supported (caller should fall back to the FP16 decode path).
 int ccv_nnc_compat_decode_qx_int8_colwise(const void* input, const ccv_nnc_tensor_param_t params, void* output_i8, void* output_scale, const size_t row_len, const int scale_along_rows, ccv_nnc_stream_context_t* const stream_context);
+// Same contract for CCV_NNC_QX_8I_ROWWISE_X (packed Q_K / IQ) weights.  The
+// stored values are used as-is, so H256-packed weights expect the activation to
+// be rotated with ccv_nnc_compat_hadamard_256_f16 instead.
+int ccv_nnc_compat_decode_8i_rowwise_x_int8_colwise(const void* input, const ccv_nnc_tensor_param_t params, void* output_i8, void* output_scale, const size_t row_len, const int scale_along_rows, ccv_nnc_stream_context_t* const stream_context);
+int ccv_nnc_compat_hadamard_256_f16(const void* input, void* output, const size_t count, ccv_nnc_stream_context_t* const stream_context);
+// Rotate (R256) and INT8-quantize GEMM activations in one step, so H256-packed
+// weights never need a rotated FP16 copy.  cols must be a multiple of 256.
+int ccv_nnc_compat_quantize_i8_rows_h256(const void* input, void* output_i8, void* output_scale, const int rows, const int cols, ccv_nnc_stream_context_t* const stream_context);
 void ccv_nnc_tensor_prefetch_async(ccv_nnc_tensor_t* const tensor, const ccv_nnc_stream_context_t* const stream_context);
 #ifdef __cplusplus
 }

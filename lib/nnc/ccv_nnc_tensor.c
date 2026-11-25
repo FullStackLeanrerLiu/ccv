@@ -90,8 +90,10 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_new(const void* const ptr, const ccv_nnc_tensor
 		tensor = (ccv_nnc_tensor_t*)ccmalloc(sizeof(ccv_nnc_tensor_t));
 		assert(CCV_TENSOR_GET_DEVICE(params.type) != CCV_COMPUTE_DEVICE_ANY);
 		if (size > 0)
+		{
+			ccv_nnc_vram_guard("tensor", size);
 			tensor->data.u8 = (uint8_t*)cumalloc(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
-		else
+		} else
 			tensor->data.u8 = 0;
 		_ccv_nnc_vram_trace_log("alloc", size, params);
 	} else {

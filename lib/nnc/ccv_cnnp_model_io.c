@@ -63,6 +63,12 @@ int ccv_cnnp_model_write(const ccv_cnnp_model_t* const model, void* const handle
 	return result;
 }
 
+// Read accounting.  An entirely missed checkpoint is not a warning: the graph keeps
+// its fp16 parameter placeholders, so a 12B encoder silently allocates ~17 GB of
+// uninitialised weights, which on WSL2 pushes residency past the card and freezes
+// the host.  Zero hits therefore aborts by default (CCV_READ_STRICT=0 to opt out).
+static int s_ccv_nnc_read_ok = 0, s_ccv_nnc_read_miss = 0;
+
 static inline int _model_tensor_read(const ccv_cnnp_model_t* const self, void* const handle, const char* const name, const ccv_nnc_tensor_io_option_t* const options, const ccv_nnc_tensor_param_t info, ccv_nnc_tensor_t** const tensor_out)
 {
 	if (self->rw.reader)
@@ -104,16 +110,15 @@ int ccv_cnnp_model_read(void* const handle, const char* const name, const ccv_nn
 			{ assert(!((uintptr_t)compiled_data->tensors.parameters[i] & (uintptr_t)1)); }
 		const int read_result = _model_tensor_read(model_out, conn, internal_name, options, info, compiled_data->tensors.parameters + i);
 		{
-			static int s_read_ok = 0, s_read_fail = 0;
 			const int trace = getenv("CCV_READ_TRACE") ? 1 : 0;
 			if (read_result == CCV_IO_FINAL)
-				++s_read_ok;
+				++s_ccv_nnc_read_ok;
 			else
-				++s_read_fail;
+				++s_ccv_nnc_read_miss;
 			if (trace && (read_result != CCV_IO_FINAL || i < 3))
-				fprintf(stderr, "[READ] %s %s ok=%d fail=%d\n", read_result == CCV_IO_FINAL ? "ok" : "MISS", internal_name, s_read_ok, s_read_fail);
-			else if (trace && ((s_read_ok + s_read_fail) % 64) == 0)
-				fprintf(stderr, "[READ] progress ok=%d fail=%d last=%s\n", s_read_ok, s_read_fail, internal_name);
+				fprintf(stderr, "[READ] %s %s ok=%d fail=%d\n", read_result == CCV_IO_FINAL ? "ok" : "MISS", internal_name, s_ccv_nnc_read_ok, s_ccv_nnc_read_miss);
+			else if (trace && ((s_ccv_nnc_read_ok + s_ccv_nnc_read_miss) % 64) == 0)
+				fprintf(stderr, "[READ] progress ok=%d fail=%d last=%s\n", s_ccv_nnc_read_ok, s_ccv_nnc_read_miss, internal_name);
 		}
 		if (read_result == CCV_IO_FINAL)
 		{
@@ -161,6 +166,19 @@ int ccv_cnnp_model_read(void* const handle, const char* const name, const ccv_nn
 		compiled_data->tensors_init.v = (uint32_t*)((uintptr_t)compiled_data->tensors_init.v | (uintptr_t)1);
 	else // Remove the flag.
 		compiled_data->tensors_init.v = CCV_NNC_INIT_V(compiled_data->tensors_init.v);
+	{
+		const char* const strict = getenv("CCV_READ_STRICT");
+		const int strict_on = strict ? (atoi(strict) != 0) : 1;
+		fprintf(stderr, "[READ] done %s: ok=%d miss=%d of %d parameters\n", name ? name : "(null)",
+			s_ccv_nnc_read_ok, s_ccv_nnc_read_miss, parameter_size);
+		if (strict_on && s_ccv_nnc_read_ok == 0 && parameter_size > 0)
+		{
+			fprintf(stderr, "[READ-STOP] nothing matched in the checkpoint for \"%s\": refusing to keep %d fp16 placeholder tensors (this is what over-commits VRAM on 11 GB)\n",
+				name ? name : "(null)", parameter_size);
+			fflush(stderr);
+			abort();
+		}
+	}
 	return CCV_IO_FINAL;
 }
 

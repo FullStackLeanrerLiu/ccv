@@ -1283,6 +1283,37 @@ int ccv_cnnp_model_tensors_any_to_alloc(const ccv_cnnp_model_t* const model, ccv
 	const int parameter_size = compiled_data->parameters->rnum;
 	const int parallel_count = _ccv_cnnp_compiled_data_parallel_count(model, compiled_data);
 	const int internal_size = compiled_data->internals->rnum;
+#if defined(HAVE_CUDA) || defined(HAVE_MPS)
+	// Pre-flight the parameter set against the residency budget.  Nothing is allocated
+	// yet at this point, so this is the cheapest place to refuse: one model whose
+	// parameters alone exceed the budget (a 12B encoder laid out as fp16 needs ~17 GB
+	// on an 11 GB card) would otherwise walk the allocation loop until WDDM starts
+	// paging, which freezes the host instead of failing the request.
+	{
+		const char* const env = getenv("CCV_PARAM_BUDGET");
+		const int check = env ? (atoi(env) != 0) : 1;
+		if (check && parameter_size > 0)
+		{
+			size_t total = 0;
+			for (i = 0; i < parameter_size; i++)
+			{
+				const ccv_nnc_tensor_symbol_t parameter = *(ccv_nnc_tensor_symbol_t*)ccv_array_get(compiled_data->parameters, i);
+				const ccv_nnc_tensor_param_t info = ccv_nnc_tensor_symbol_params(parameter.graph, parameter);
+				if (CCV_TENSOR_GET_MEMORY(info.type) != CCV_TENSOR_GPU_MEMORY)
+					continue;
+				total += ccv_nnc_tensor_data_size(info);
+			}
+			const size_t budget = ccv_nnc_vram_budget_bytes();
+			if (budget > 0 && total > budget)
+			{
+				fprintf(stderr, "[PARAM-STOP] parameter set needs %dMB > budget %dMB (%d params): refusing to pre-allocate\n",
+					(int)(total >> 20), (int)(budget >> 20), parameter_size);
+				fflush(stderr);
+				abort();
+			}
+	}
+	}
+#endif
 	for (i = 0; i < parameter_size; i++)
 	{
 		// parameters has to be allocated all together.

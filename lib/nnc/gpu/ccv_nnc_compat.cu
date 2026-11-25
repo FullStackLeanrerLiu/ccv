@@ -664,6 +664,63 @@ void ccv_nnc_vram_report(const char* const site, const size_t need_bytes)
 		(int)(free_bytes >> 20), (int)(s_ccv_nnc_vram_budget >> 20), over ? "OVER" : "ok");
 }
 
+// Hard stop instead of paging.  On WSL2/WDDM an over-committed allocation does not
+// fail with cudaErrorMemoryAllocation: the driver silently evicts resident tensors
+// into host memory, throughput collapses to ~30 MB/s and Windows itself becomes
+// unresponsive (the whole box has to be rebooted).  So the guard refuses up front.
+static int s_ccv_nnc_vram_hard = -1;
+static size_t s_ccv_nnc_vram_cap = 0;
+
+static void _ccv_nnc_vram_hard_init(void)
+{
+	if (s_ccv_nnc_vram_hard >= 0)
+		return;
+	const char* const env = getenv("CCV_VRAM_HARD");
+	s_ccv_nnc_vram_hard = env ? (atoi(env) != 0) : 1;
+	_ccv_nnc_vram_ensure_init();
+	if (!s_ccv_nnc_vram_total)
+	{
+		s_ccv_nnc_vram_hard = 0;
+		return;
+	}
+	const char* const mb = getenv("CCV_VRAM_HARD_MB");
+	const long long cap_mb = mb ? atoll(mb) : 0;
+	if (cap_mb > 0)
+		s_ccv_nnc_vram_cap = (size_t)cap_mb * 1024 * 1024;
+	else
+	{ // Leave 768 MB for the driver / WDDM bookkeeping / the desktop compositor.
+		const size_t reserve = (size_t)768 * 1024 * 1024;
+		s_ccv_nnc_vram_cap = s_ccv_nnc_vram_total > reserve ? s_ccv_nnc_vram_total - reserve : s_ccv_nnc_vram_total;
+	}
+	if (s_ccv_nnc_vram_cap > s_ccv_nnc_vram_total)
+		s_ccv_nnc_vram_cap = s_ccv_nnc_vram_total;
+	fprintf(stderr, "[VRAM] hard guard=%s cap=%dMB (total=%dMB)\n", s_ccv_nnc_vram_hard ? "on" : "off",
+		(int)(s_ccv_nnc_vram_cap >> 20), (int)(s_ccv_nnc_vram_total >> 20));
+}
+
+void ccv_nnc_vram_guard(const char* const site, const size_t need_bytes)
+{
+	if (need_bytes == 0)
+		return;
+	_ccv_nnc_vram_hard_init();
+	if (!s_ccv_nnc_vram_hard)
+		return;
+	size_t free_bytes = 0, total_bytes = 0;
+	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
+		return;
+	// WDDM paging starts as soon as the free list gets thin, so both conditions matter:
+	// the request has to fit in what is actually free *and* stay under the absolute cap.
+	const size_t headroom = (size_t)512 * 1024 * 1024;
+	const size_t used = total_bytes - free_bytes;
+	if (need_bytes + headroom <= free_bytes && used + need_bytes <= s_ccv_nnc_vram_cap)
+		return;
+	fprintf(stderr, "[VRAM-STOP] site=%s need=%dMB used=%dMB free=%dMB cap=%dMB -- refusing to over-commit (WDDM paging would freeze the host)\n",
+		(site ? site : "?"), (int)(need_bytes >> 20), (int)(used >> 20), (int)(free_bytes >> 20),
+		(int)(s_ccv_nnc_vram_cap >> 20));
+	fflush(stderr);
+	abort();
+}
+
 void* ccv_nnc_stream_compat_get_workspace(const ccv_nnc_stream_context_t* const stream_context, const size_t workspace_size, const int mem)
 {
 	if (workspace_size <= 0)
@@ -687,6 +744,7 @@ void* ccv_nnc_stream_compat_get_workspace(const ccv_nnc_stream_context_t* const 
 			return device_local->workspace;
 		// Growing the persistent per-stream pool is the moment where residency
 		// crosses the budget on this box, so account it here.
+		ccv_nnc_vram_guard("workspace", workspace_size);
 		ccv_nnc_vram_report("workspace", workspace_size);
 		int device_id;
 		CUDA_ENFORCE(cudaGetDevice(&device_id));

@@ -1786,6 +1786,56 @@ void ccv_nnc_compat_decode_qx(const void* input, const ccv_nnc_tensor_param_t pa
 	}
 }
 
+// ---- CCV_NNC_QX_8I_ROWWISE (0x900) bound in place ----
+//
+// 0x900 stores one INT8 per value, laid out row-major with the innermost tensor
+// dim as the row (ccv_nnc_compat_decode_qx passes params.dim[nd - 1] as
+// row_length), followed by one FP16 scale per row at align128(count).  For a 2-D
+// weight stored [N(out), K(in)] -- the layout every observed 0x900 DiT weight
+// uses -- row index == output feature, so:
+//   * scale[n] is exactly the per-output-feature factor the INT8 epilogue wants;
+//   * the row-major [N, K] payload is byte-identical to a column-major [K, N]
+//     INT8 matrix, which is what cuBLAS (OP_T, lda = K) and the CUTLASS NT s8
+//     kernel consume.
+// Therefore the checkpoint bytes can be read by the GEMM as-is: no decode pass,
+// no scratch buffer, no cache entry.
+//
+// Returns NULL unless every one of those assumptions holds, so a mismatch falls
+// back to the regular FP16 decode instead of silently reading garbage.
+const void* ccv_nnc_compat_8i_rowwise_int8_scale(const void* input, const ccv_nnc_tensor_param_t params, const size_t row_len, const size_t expect_rows)
+{
+	if (!input || row_len == 0 || expect_rows == 0)
+		return 0;
+	if (CCV_GET_DATA_TYPE(params.datatype) != CCV_QX)
+		return 0;
+	if ((params.datatype & 0xf00) != CCV_NNC_QX_8I_ROWWISE)
+		return 0;
+	// The scale is FP16 on disk; any other precision would need conversion.
+	if (((params.datatype & 0xff) << 12) != CCV_16F)
+		return 0;
+	// No extra format bits (rotation etc.) are expected for the plain rowwise codec.
+	if (params.reserved != 0)
+		return 0;
+	// The INT8 GEMM needs the leading dimension (K) to be a multiple of 4; the
+	// scale offset is defined against a 128-byte aligned payload end.
+	if ((row_len & 3) != 0)
+		return 0;
+	const size_t count = ccv_nnc_tensor_count(params);
+	if (count == 0 || count % row_len != 0)
+		return 0;
+	// Each stored row must be one output feature.
+	if (count / row_len != expect_rows)
+		return 0;
+	const size_t scale_offset = (count + 127) & ~(size_t)127;
+	const size_t scale_size = (count / row_len) * sizeof(__half);
+	if (ccv_nnc_tensor_data_size_without_padding(params) < scale_offset + scale_size)
+		return 0;
+	if ((((uintptr_t)input) & 15) != 0)
+		return 0;
+	return (const uint8_t*)input + scale_offset;
+}
+
+
 // ---- W8A8 INT8 GEMM decode for 8i_rowwise_x (packed Q_K) weights ----
 //
 // Single pass: the packed codecs decode to integers times a per-row FP16 scale,

@@ -75,6 +75,13 @@ int ccv_nnc_compat_decode_qx_int8_colwise(const void* input, const ccv_nnc_tenso
 // stored values are used as-is, so H256-packed weights expect the activation to
 // be rotated with ccv_nnc_compat_hadamard_256_f16 instead.
 int ccv_nnc_compat_decode_8i_rowwise_x_int8_colwise(const void* input, const ccv_nnc_tensor_param_t params, void* output_i8, void* output_scale, const size_t row_len, const int scale_along_rows, ccv_nnc_stream_context_t* const stream_context);
+// CCV_NNC_QX_8I_ROWWISE (0x900) needs no decode at all: the payload is one INT8
+// per value (row-major with the innermost dim as the row) followed by one FP16
+// scale per row at the next 128-byte boundary, so for a 2-D weight stored
+// [N(out), K(in)] it *is* the INT8 column-major [K, N] matrix the INT8 GEMMs
+// consume.  Returns the per-row FP16 scale pointer to use in place, or NULL when
+// the tensor does not match that layout (caller keeps the FP16 decode path).
+CCV_WARN_UNUSED(const void*) ccv_nnc_compat_8i_rowwise_int8_scale(const void* input, const ccv_nnc_tensor_param_t params, const size_t row_len, const size_t expect_rows);
 int ccv_nnc_compat_hadamard_256_f16(const void* input, void* output, const size_t count, ccv_nnc_stream_context_t* const stream_context);
 // Rotate (R256) and INT8-quantize GEMM activations in one step, so H256-packed
 // weights never need a rotated FP16 copy.  cols must be a multiple of 256.

@@ -149,6 +149,22 @@ static int _ccv_nnc_gemm_int8_enabled(void)
 	return cached;
 }
 
+// 0x900 (CCV_NNC_QX_8I_ROWWISE) weights are already an INT8 matrix plus a per-
+// output-feature FP16 scale, so the INT8 GEMM can read the checkpoint bytes in
+// place instead of materializing FP16 weights every step (see
+// ccv_nnc_compat_8i_rowwise_int8_scale).  On by default; =0 restores the FP16
+// decode path for A/B.
+static int _ccv_nnc_gemm_int8_row_alias(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_INT8_ROW_ALIAS");
+		cached = v ? (atoi(v) != 0) : 1;
+	}
+	return cached;
+}
+
 static int _ccv_nnc_gemm_int8_min_tile(void)
 {
 	static int cached = -1;
@@ -823,7 +839,10 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	const int w_h256 = w_packed && ((w->info.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) != 0);
 	const int use_int8_gemm = _ccv_nnc_gemm_int8_enabled() &&
 		a_datatype == CCV_16F && w_datatype == CCV_16F && b->info.datatype == CCV_16F &&
-		(w_subtype == 0x600 || w_subtype == 0x800 || w_subtype == CCV_NNC_QX_8I_ROWWISE_X) &&
+		(w_subtype == 0x600 || w_subtype == 0x800 || w_subtype == CCV_NNC_QX_8I_ROWWISE_X ||
+		 // Plain rowwise (0x900) rides the same path: its INT8 payload binds in
+		 // place and its per-row scale is the per-output-feature factor.
+		 w_subtype == CCV_NNC_QX_8I_ROWWISE) &&
 		// H256 rotation works on 256-element blocks, so the packed row length must
 		// be a multiple of 256 (the codec already guarantees this).
 		(!w_h256 || (a_cols % 256) == 0) &&
@@ -905,7 +924,27 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		int8_t* w_i8 = w_i8_scratch;
 		__half* w_scale = w_scale_scratch;
 		int cache_hit = 0, cache_reserved = 0;
-		if (!(s_skip_mask & 1))
+		// 0x900 binds in place: the payload is already the INT8 [K, N] matrix and
+		// the checkpoint carries the per-output-feature FP16 scale right after it,
+		// so nothing is decoded and no cache entry is taken.
+		int rowwise_bound = 0;
+		if (!w_packed && w_subtype == CCV_NNC_QX_8I_ROWWISE && transpose_w &&
+			_ccv_nnc_gemm_int8_row_alias() && ccv_nnc_tensor_nd(w_params.dim) == 2 &&
+			(size_t)w_params.dim[1] == (size_t)a_cols && (size_t)w_params.dim[0] == (size_t)b_cols)
+		{
+			const void* const row_scale = ccv_nnc_compat_8i_rowwise_int8_scale(w->data.u8, w_params, (size_t)a_cols, (size_t)b_cols);
+			if (row_scale)
+			{
+				rowwise_bound = 1;
+				w_i8 = (int8_t*)w->data.u8;
+				w_scale = (__half*)row_scale;
+				if (diag8)
+					fprintf(stderr, "[INT8-GEMM] #%d rowwise bound in place: N=%d K=%d scale_off=%zu\n", s_int8_seq, b_cols, a_cols, (size_t)((const uint8_t*)row_scale - (const uint8_t*)w->data.u8));
+			} else if (diag8) {
+				fprintf(stderr, "[INT8-GEMM] #%d rowwise bind rejected: dim=[%d,%d] K=%d N=%d reserved=0x%x dt=0x%x\n", s_int8_seq, w_params.dim[0], w_params.dim[1], a_cols, b_cols, w_params.reserved, w_params.datatype);
+			}
+		}
+		if (!rowwise_bound && !(s_skip_mask & 1))
 		{
 			uintptr_t w_key = (uintptr_t)w->data.u8;
 			if (_ccv_nnc_int8_cache_lookup(w_key, w_count, w_params.reserved, w_row_len, w_subtype, transpose_w, (void**)&w_i8, (void**)&w_scale))
@@ -918,9 +957,9 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				w_scale = w_scale_scratch;
 			}
 		}
-		const int decoded = (s_skip_mask & 1 || cache_hit) ? 0 : (w_packed ?
+		const int decoded = rowwise_bound ? 0 : ((s_skip_mask & 1 || cache_hit) ? 0 : (w_packed ?
 			ccv_nnc_compat_decode_8i_rowwise_x_int8_colwise(w->data.u8, w_params, w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context) :
-			ccv_nnc_compat_decode_qx_int8_colwise(w->data.u8, w_params, w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context));
+			ccv_nnc_compat_decode_qx_int8_colwise(w->data.u8, w_params, w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context)));
 		if (cache_reserved)
 		{
 			if (decoded == 0)

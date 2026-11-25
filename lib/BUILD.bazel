@@ -489,7 +489,7 @@ cuda_library(
 	deps = [
 		":nnc_headers",
 		":nnc_cuda_compat",
-		":cutlass_headers"
+		"@cutlass//:cutlass"   # vendored CUTLASS headers (third_party/cutlass in the parent workspace)
 	] + select({
 		"//config:have_cuda_sm80": [
 			":nnc_cuda_compat_sm80"

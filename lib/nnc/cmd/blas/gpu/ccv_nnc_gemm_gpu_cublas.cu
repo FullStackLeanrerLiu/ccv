@@ -855,6 +855,20 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		// elements) to be multiples of 4: lda_inc = K or N, ldb_inc = K, ldc = N.
 		(a_cols % 4 == 0) && (b_cols % 4 == 0) &&
 		b_rows >= _ccv_nnc_gemm_int8_min_m() && (uint64_t)a_cols * w_cols >= (uint64_t)_ccv_nnc_gemm_int8_min_tile();
+	if (!use_int8_gemm && w_subtype != 0)
+	{
+		const char* const qx_skip_diag = getenv("CCV_GEMM_INT8_DIAG");
+		if (qx_skip_diag && atoi(qx_skip_diag) != 0)
+			fprintf(stderr, "[QX-SKIP] subtype=0x%03x res=0x%x M=%d K=%d N=%d enabled=%d dt_a=0x%x dt_w=0x%x dt_b=0x%x nd=%d/%d/%d contig=%d%d%d ta=%d downcast=%d accum=%d bs=%d/%d/%d bias=%d(%d) min_m=%d a_cols4=%d b_cols4=%d prod=%llu min_tile=%d\n",
+				w_subtype, w->info.reserved, b_rows, a_cols, b_cols, _ccv_nnc_gemm_int8_enabled(),
+				a->info.datatype, w->info.datatype, b->info.datatype,
+				ccv_nnc_tensor_nd(a->info.dim), ccv_nnc_tensor_nd(w->info.dim), ccv_nnc_tensor_nd(b->info.dim),
+				CCV_IS_TENSOR_CONTIGUOUS(a) ? 1 : 0, CCV_IS_TENSOR_CONTIGUOUS(w) ? 1 : 0, CCV_IS_TENSOR_CONTIGUOUS(b) ? 1 : 0,
+				transpose_a ? 1 : 0, is_downcast ? 1 : 0, (cmd.info.blas.flags & CCV_NNC_ACCUMULATE_OUTPUT) ? 1 : 0,
+				a_batch_size, w_batch_size, b_batch_size,
+				bias ? 1 : 0, bias ? bias->info.datatype : 0, _ccv_nnc_gemm_int8_min_m(),
+				(a_cols % 4 == 0) ? 1 : 0, (b_cols % 4 == 0) ? 1 : 0,
+				(unsigned long long)a_cols * (unsigned long long)w_cols, _ccv_nnc_gemm_int8_min_tile());
 	if (use_int8_gemm)
 	{
 		cudaStream_t stream = ccv_nnc_stream_context_get_stream(stream_context);

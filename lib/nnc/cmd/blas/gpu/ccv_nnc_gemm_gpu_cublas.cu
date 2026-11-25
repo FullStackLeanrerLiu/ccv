@@ -585,17 +585,43 @@ static int _ccv_nnc_gemm_i8_cutlass(const int8_t* const a, const int8_t* const w
 		return 0;
 	if (w_k_major ? ((N % 16) != 0) : ((K % 16) != 0))
 		return 0;
+	static int s_reported = 0;
 	int ok = 0;
 	if (w_k_major)
 		return 0;
 	{
 		static _ccv_nnc_cutlass_i8_nt_t s_gemm;
 		_ccv_nnc_cutlass_i8_nt_t::Arguments args({M, N, K}, {a, K}, {w, K}, {c, N}, {c, N}, {1, 0});
-		if (s_gemm.can_implement(args) != cutlass::Status::kSuccess || s_gemm.get_workspace_size(args) != 0)
+		const cutlass::Status st = s_gemm.can_implement(args);
+		if (st != cutlass::Status::kSuccess)
+		{
+			if (!s_reported)
+			{
+				s_reported = 1;
+				fprintf(stderr, "[CUTLASS-I8] can_implement failed (%d %s) M=%d N=%d K=%d ldb=K\n", (int)st, cutlassGetStatusString(st), M, N, K);
+			}
 			return 0;
+		}
+		if (s_gemm.get_workspace_size(args) != 0)
+		{
+			if (!s_reported)
+			{
+				s_reported = 1;
+				fprintf(stderr, "[CUTLASS-I8] needs workspace %zu, M=%d N=%d K=%d\n", s_gemm.get_workspace_size(args), M, N, K);
+			}
+			return 0;
+		}
 		if (s_gemm.initialize(args, nullptr, stream) != cutlass::Status::kSuccess)
 			return 0;
 		ok = (s_gemm.run(stream) == cutlass::Status::kSuccess);
+		static long s_cut_ok = 0;
+		if (ok && !s_reported)
+		{
+			s_reported = 1;
+			fprintf(stderr, "[CUTLASS-I8] engaged (M=%d N=%d K=%d)\n", M, N, K);
+		}
+		if (ok)
+			++s_cut_ok;
 	}
 	return ok;
 #else

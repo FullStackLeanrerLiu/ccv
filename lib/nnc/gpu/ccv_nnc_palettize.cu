@@ -7,6 +7,9 @@ extern "C" {
 }
 #include <nnc/gpu/ccv_nnc_compat.h>
 #include <type_traits>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 
 template<typename NUM>
 __global__ void _ccv_nnc_q4_slow(const size_t count, const size_t length, const int number_in_blocks, const int number_in_blocks_2, const uint8_t* const a, NUM* const b)
@@ -1767,12 +1770,31 @@ void ccv_nnc_compat_hadamard_256(const void* input, const int datatype, const si
 		_ccv_nnc_hadamard_256<<<(block_count + 7) / 8, 256, 0, stream>>>(block_count, (const float*)input, (float*)output, aligned);
 }
 
+static double _ccv_nnc_qx_now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int _ccv_nnc_qx_time(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char* const e = getenv("CCV_QX_TIME");
+		v = (e && atoi(e) > 0) ? 1 : 0;
+	}
+	return v;
+}
+
 void ccv_nnc_compat_decode_qx(const void* input, const ccv_nnc_tensor_param_t params, void* output, ccv_nnc_stream_context_t* const stream_context)
 {
 	assert(CCV_GET_DATA_TYPE(params.datatype) == CCV_QX);
 	const size_t count = ccv_nnc_tensor_count(params);
 	const int datatype = (params.datatype & 0xff) << 12;
 	const int subtype = params.datatype & 0xf00;
+	const int qx_timing = _ccv_nnc_qx_time();
+	const double qx_t0 = qx_timing ? _ccv_nnc_qx_now() : 0;
 	if (subtype >= 0x400 && subtype <= 0x800)
 		ccv_nnc_compat_depalettize(input, datatype, ccv_nnc_tensor_data_size_without_padding(params), subtype >> 8, params.reserved, output, count, stream_context);
 	else if (subtype == CCV_NNC_QX_8I_ROWWISE) {
@@ -1783,6 +1805,20 @@ void ccv_nnc_compat_decode_qx(const void* input, const ccv_nnc_tensor_param_t pa
 		ccv_nnc_compat_dequantize_8i_rowwise_x_fp(input, datatype, ccv_nnc_tensor_data_size_without_padding(params), params.dim[nd - 1], params.reserved, output, count, stream_context);
 	} else {
 		assert(0);
+	}
+	if (qx_timing) {
+		CUDA_ENFORCE(cudaStreamSynchronize(ccv_nnc_stream_context_get_stream(stream_context)));
+		static double s_ccv_nnc_qx_cum = 0;
+		static size_t s_ccv_nnc_qx_bytes = 0;
+		static size_t s_ccv_nnc_qx_calls = 0;
+		const double dt = _ccv_nnc_qx_now() - qx_t0;
+		const size_t bytes = ccv_nnc_tensor_data_size_without_padding(params);
+		s_ccv_nnc_qx_cum += dt;
+		s_ccv_nnc_qx_bytes += bytes;
+		++s_ccv_nnc_qx_calls;
+		fprintf(stderr, "[QX-TIME] #%zu subtype=0x%x reserved=0x%x nd=%d count=%zu %.1f ms %.1f MB/s | cum=%.2f s %.0f MB\n",
+			s_ccv_nnc_qx_calls, subtype, params.reserved, ccv_nnc_tensor_nd(params.dim), count,
+			dt * 1e3, dt > 1e-9 ? (double)bytes / dt / 1e6 : 0, s_ccv_nnc_qx_cum, (double)s_ccv_nnc_qx_bytes / 1048576.0);
 	}
 }
 

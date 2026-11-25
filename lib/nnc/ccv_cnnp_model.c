@@ -1304,12 +1304,21 @@ int ccv_cnnp_model_tensors_any_to_alloc(const ccv_cnnp_model_t* const model, ccv
 				total += ccv_nnc_tensor_data_size(info);
 			}
 			const size_t budget = ccv_nnc_vram_budget_bytes();
+			const char* const strictEnv = getenv("CCV_PARAM_BUDGET_STRICT");
+			const int strict = strictEnv ? (atoi(strictEnv) != 0) : 0;
 			if (budget > 0 && total > budget)
 			{
-				fprintf(stderr, "[PARAM-STOP] parameter set needs %dMB > budget %dMB (%d params): refusing to pre-allocate\n",
-					(int)(total >> 20), (int)(budget >> 20), parameter_size);
+				// The symbol-declared size is the *unquantized* upper bound: an i8x / q8p
+				// checkpoint materialises at roughly half of it, so this figure overshoots on
+				// every quantized encoder. Warn by default and only refuse when the caller
+				// knows the checkpoint really is full precision (CCV_PARAM_BUDGET_STRICT=1).
+				// The hard backstop stays ccv_nnc_vram_guard, which measures real residency
+				// per allocation and never lets WDDM start paging.
+				fprintf(stderr, "[PARAM-%s] declared parameter set needs %dMB vs budget %dMB (%d params)\n",
+					strict ? "STOP" : "WARN", (int)(total >> 20), (int)(budget >> 20), parameter_size);
 				fflush(stderr);
-				abort();
+				if (strict)
+					abort();
 			}
 	}
 	}

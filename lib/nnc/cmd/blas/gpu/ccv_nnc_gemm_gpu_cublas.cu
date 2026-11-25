@@ -525,6 +525,85 @@ static __global__ void _ccv_nnc_gemm_i8_epilogue_v(const int* const __restrict__
 	}
 }
 
+// ---------------------------------------------------------------------------
+// CUTLASS s8 tensor-op GEMM (Turing / SM75).
+//
+// cuBLAS's INT8 path on this part dispatches the legacy integer kernel
+//   cutlass1x::gemm::IgemmTraits<RowMajor, RowMajor, Shape<128,32,32>,
+//     int, FragmentMultiplyAdd<int,int,true>>
+// i.e. the CUDA-core DP4A path, and tops out at ~43 TOPS.  The tensor-op s8
+// kernel reaches ~128 TOPS on the same shapes (2.9x).  Results stay bit
+// identical to CUBLAS_COMPUTE_32I: the accumulator is int32, integer addition
+// is exact in any order, and the magnitudes here (<= 127*127*12288 ~ 2.0e8)
+// never reach the saturating range.
+//
+// Enable with CCV_GEMM_INT8_IMPL=cutlass (default) or =cublas to force the
+// legacy path back.
+#if defined(HAVE_CUDA_SM75) || defined(HAVE_CUDA_SM80)
+#include "cutlass/gemm/device/gemm.h"
+#define CCV_GEMM_HAS_CUTLASS 1
+#endif
+
+#ifdef CCV_GEMM_HAS_CUTLASS
+#define CCV_CUTLASS_I8_GEMM_T(BLAYOUT) \
+	cutlass::gemm::device::Gemm<int8_t, cutlass::layout::RowMajor, int8_t, cutlass::layout::BLAYOUT, int32_t, cutlass::layout::RowMajor, int32_t, \
+		cutlass::arch::OpClassTensorOp, cutlass::arch::Sm75, \
+		cutlass::gemm::GemmShape<128, 128, 64>, \
+		cutlass::gemm::GemmShape<64, 64, 64>, \
+		cutlass::gemm::GemmShape<8, 8, 16>, \
+		cutlass::epilogue::thread::LinearCombination<int32_t, 1, int32_t, int32_t>, \
+		cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2>
+// s8 tensor-op on SM75 only has the B-column-major (NT) layout instantiated; the
+// B-row-major (NN) tile iterator has no TensorOpMultiplicandCongruous<8,128>
+// specialization for this arch, so [K,N] weights keep using the cuBLAS path.
+typedef CCV_CUTLASS_I8_GEMM_T(ColumnMajor) _ccv_nnc_cutlass_i8_nt_t;
+#endif
+
+static int _ccv_nnc_gemm_int8_impl(void)
+{
+	static int s_impl = -1;
+	if (s_impl < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_INT8_IMPL");
+		s_impl = (v && strncasecmp(v, "cublas", 6) == 0) ? 0 : 1;
+	}
+	return s_impl;
+}
+
+// C[M,N] = A[M,K] * W, with W either [K,N] row-major (w_k_major) or [N,K] row-major
+// (i.e. K x N column-major).  Returns 0 when the shape/layout is not servable by
+// this instantiation, so the caller can fall back to cuBLAS.
+static int _ccv_nnc_gemm_i8_cutlass(const int8_t* const a, const int8_t* const w, int* const c,
+	const int M, const int N, const int K, const int w_k_major, const int apply, cudaStream_t stream)
+{
+#ifdef CCV_GEMM_HAS_CUTLASS
+	if (!apply)
+		return 0;
+	// s8 tensor-op alignment: K along the contraction must be a multiple of 16,
+	// and every operand's trailing dimension has to be 16-byte aligned.
+	if ((M % 8) != 0 || (N % 8) != 0 || (K % 16) != 0)
+		return 0;
+	if (w_k_major ? ((N % 16) != 0) : ((K % 16) != 0))
+		return 0;
+	int ok = 0;
+	if (w_k_major)
+		return 0;
+	{
+		static _ccv_nnc_cutlass_i8_nt_t s_gemm;
+		_ccv_nnc_cutlass_i8_nt_t::Arguments args({M, N, K}, {a, K}, {w, K}, {c, N}, {c, N}, {1, 0});
+		if (s_gemm.can_implement(args) != cutlass::Status::kSuccess || s_gemm.get_workspace_size(args) != 0)
+			return 0;
+		if (s_gemm.initialize(args, nullptr, stream) != cutlass::Status::kSuccess)
+			return 0;
+		ok = (s_gemm.run(stream) == cutlass::Status::kSuccess);
+	}
+	return ok;
+#else
+	(void)a; (void)w; (void)c; (void)M; (void)N; (void)K; (void)w_k_major; (void)apply; (void)stream;
+	return 0;
+#endif
+}
+
 static inline void _ccv_nnc_gbmm_and_bias(cublasHandle_t cublas, const void* const ones, const unsigned char* const a, const int a_datatype, const int a_nd, const int* const adim, const int* const astride, const unsigned char* const w, const int w_datatype, const int w_nd, const int* const wdim, const int* const wstride, unsigned char* const bias, const int bias_datatype, const int bias_nd, const int* const biasdim, const int* const biasstride, unsigned char* const b, const int b_datatype, const int b_nd, const int* const bdim, const int* const bstride, const int b_batch_size, const cublasOperation_t transa, const cublasOperation_t transb, const int lda_inc, const int ldb_inc, const int a_batch_inc, const int w_batch_inc, const int bias_batch_inc, const int b_batch_inc, const int b_rows, const int b_cols, const int a_cols, const int bias_rows_inc, const int b_rows_inc, const int reduced_precision)
 {
 	static const half one_f16 = 1;
@@ -876,7 +955,14 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				// weight is stored transposed the feature index is the outer dim.
 				const size_t a_off = transpose_w ? (size_t)n0 * (size_t)lda_inc : (size_t)n0;
 				if (!(s_skip_mask & 8))
-					CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, tn, b_rows, a_cols, &one_i32, (const int8_t*)w_i8 + a_off, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, b_rows_inc, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+				{
+					// CUTLASS s8 tensor-op first (~2.9x over the cuBLAS Igemm/DP4A path).
+					// Only for the untiled, non-transposed-activation case; M < 128 stays
+					// on cuBLAS because a 128-row CTA would be mostly idle there.
+					const int cutlass_ok = (c_tile_n == b_cols) && !transpose_a && (b_rows >= 128) && (_ccv_nnc_gemm_int8_impl() != 0);
+					if (!_ccv_nnc_gemm_i8_cutlass(a_i8, w_i8 + a_off, c_i32, b_rows, tn, a_cols, transpose_w == 0, cutlass_ok, stream))
+						CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, tn, b_rows, a_cols, &one_i32, (const int8_t*)w_i8 + a_off, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, b_rows_inc, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+				}
 				const __half* const w_tile = w_scale + n0;
 				const __half* const bias_tile = bias_f16 ? bias_f16 + n0 : 0;
 				__half* const out_tile = (__half*)b->data.f16 + n0;

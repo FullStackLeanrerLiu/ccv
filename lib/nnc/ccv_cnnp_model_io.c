@@ -74,6 +74,8 @@ int ccv_cnnp_model_read(void* const handle, const char* const name, const ccv_nn
 {
 	sqlite3* conn = (sqlite3*)handle;
 	assert(conn);
+	if (getenv("CCV_READ_TRACE"))
+		fprintf(stderr, "[READ-FILE] name=%s file=%s\n", name ? name : "(null)", sqlite3_db_filename(conn, "main"));
 	ccv_cnnp_compiled_data_t* const compiled_data = model_out->compiled_data;
 	assert(compiled_data); // The model has to be compiled.
 	const int tensors_init = !!compiled_data->tensors_init.v;

@@ -438,6 +438,15 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 	}
 	int dim[CCV_NNC_MAX_DIM_ALLOC];
 	memcpy(dim, sqlite3_column_blob(tensor_select_stmt, 4), ccv_min(sizeof(dim), sqlite3_column_bytes(tensor_select_stmt, 4)));
+	{
+		const char* const tio = getenv("CCV_TENSOR_IO_DIAG");
+		if (tio && atoi(tio) != 0)
+			fprintf(stderr, "[TIO] %s file_dt=0x%x out_dt=0x%x reserved=0x%x nd=%d dim=%d,%d,%d,%d out_gpu=%d decode=%d bytes=%ld\n",
+				name, datatype, tensor_params.datatype, tensor_params.reserved, ccv_nnc_tensor_nd(tensor_params.dim),
+				tensor_params.dim[0], tensor_params.dim[1], tensor_params.dim[2], tensor_params.dim[3],
+				(CCV_TENSOR_GET_MEMORY(tensor_params.type) == CCV_TENSOR_GPU_MEMORY) ? 1 : 0,
+				(options && options->decode) ? 1 : 0, (long)data_bytes);
+	}
 	const int nd = ccv_nnc_tensor_nd(dim);
 	if (datatype != tensor_params.datatype && CCV_GET_DATA_TYPE(tensor_params.datatype) != CCV_QX)
 	{

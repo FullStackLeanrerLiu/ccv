@@ -1326,6 +1326,9 @@ void ccv_cnnp_model_tensors_init_1(const ccv_cnnp_model_t* const model, ccv_cnnp
 		if (CCV_TENSOR_GET_DEVICE(info.type) == CCV_COMPUTE_DEVICE_ANY)
 			CCV_TENSOR_SET_DEVICE_ID(info.type, 0);
 		const int device_id = CCV_TENSOR_GET_DEVICE_ID(info.type);
+		if (getenv("CCV_PARAM_TRACE") && i < 600)
+			fprintf(stderr, "[PARAM-TRACE] #%d/%d dt=0x%x dims=%d,%d,%d,%d gpu=%d\n", i, parameter_size, info.datatype,
+				info.dim[0], info.dim[1], info.dim[2], info.dim[3], (CCV_TENSOR_GET_MEMORY(info.type) == CCV_TENSOR_GPU_MEMORY) ? 1 : 0);
 		compiled_data->tensors.parameters[i] = ccv_nnc_tensor_new(0, info, 0);
 		for (j = 1; j < parallel_count; j++)
 		{

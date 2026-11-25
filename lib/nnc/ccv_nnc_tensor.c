@@ -1,10 +1,37 @@
 #include "ccv_nnc.h"
 #include "ccv_nnc_easy.h"
 #include "ccv_nnc_internal.h"
+#include <stdio.h>
+#include <stdlib.h>
 #ifdef HAVE_CUDA
 #include "gpu/ccv_nnc_compat.h"
 #elif defined(HAVE_MPS)
 #include "mps/ccv_nnc_mps.h"
+#endif
+
+#ifdef HAVE_CUDA
+// Residency tracer: CCV_VRAM_TRACE=1 logs every GPU tensor allocation / free with
+// its size and the resulting used/free VRAM.  This is how the 11.2 GB box's peak
+// gets attributed to concrete tensors instead of guesses (the text-encode stage
+// peaked at 10.95 GB with only ~300 MB headroom, which is what makes WSL2/WDDM
+// start paging tensors out to host memory).
+static int s_ccv_nnc_vram_trace_inited = 0;
+static int s_ccv_nnc_vram_trace = 0;
+static void _ccv_nnc_vram_trace_log(const char* const op, const size_t size, const ccv_nnc_tensor_param_t params)
+{
+	if (!s_ccv_nnc_vram_trace_inited)
+	{
+		s_ccv_nnc_vram_trace_inited = 1;
+		s_ccv_nnc_vram_trace = getenv("CCV_VRAM_TRACE") ? 1 : 0;
+	}
+	if (!s_ccv_nnc_vram_trace)
+		return;
+	const size_t used_bytes = ccv_nnc_vram_used_bytes();
+	const size_t budget_bytes = ccv_nnc_vram_budget_bytes();
+	fprintf(stderr, "[VRAM-TRACE] %s size=%dMB dtype=0x%x dims=%d,%d,%d,%d used=%dMB budget=%dMB\n",
+		op, (int)(size >> 20), params.datatype, params.dim[0], params.dim[1], params.dim[2], params.dim[3],
+		(int)(used_bytes >> 20), (int)(budget_bytes >> 20));
+}
 #endif
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -53,6 +80,7 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_new(const void* const ptr, const ccv_nnc_tensor
 			tensor->data.u8 = (uint8_t*)cumalloc(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
 		else
 			tensor->data.u8 = 0;
+		_ccv_nnc_vram_trace_log("alloc", size, params);
 	} else {
 		assert(CCV_TENSOR_GET_MEMORY(params.type) == CCV_TENSOR_CPU_MEMORY);
 		ccmemalign((void **)&tensor, 64, tensor_hdr_size + size);
@@ -383,7 +411,10 @@ void ccv_nnc_tensor_free(ccv_nnc_tensor_t* const tensor)
 		cuunregister(tensor->data.u8);
 	if (CCV_TENSOR_GET_MEMORY(tensor->info.type) == CCV_TENSOR_GPU_MEMORY &&
 		!(tensor->type & CCV_NO_DATA_ALLOC)) // If this is GPU memory and it is allocated, free.
+	{
+		_ccv_nnc_vram_trace_log("free", ccv_nnc_tensor_data_size(tensor->info), tensor->info);
 		cufree(CCV_TENSOR_GET_DEVICE_ID(tensor->info.type), tensor->data.u8);
+	}
 #elif defined(HAVE_MPS)
 	if (CCV_TENSOR_GET_MEMORY(tensor->info.type) == CCV_TENSOR_GPU_MEMORY &&
 		!(tensor->type & CCV_NO_DATA_ALLOC)) // If this is GPU memory and it is allocated, free.

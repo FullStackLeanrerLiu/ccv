@@ -949,7 +949,14 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			uintptr_t w_key = (uintptr_t)w->data.u8;
 			if (_ccv_nnc_int8_cache_lookup(w_key, w_count, w_params.reserved, w_row_len, w_subtype, transpose_w, (void**)&w_i8, (void**)&w_scale))
 				cache_hit = 1;
-			else if (_ccv_nnc_int8_cache_reserve(w_key, w_count, w_params.reserved, w_row_len, w_subtype, transpose_w, w_scale_rows, (void**)&w_i8, (void**)&w_scale))
+			// Decoded-cache admission is budget driven: on this 11.2 GB box the
+			// resident set already exceeds physical VRAM, so holding a decoded
+			// FP16/INT8 copy in the cache is exactly what pushes weights out to
+			// host memory (~30 MB/s effective under WSL2/WDDM).  When the budget
+			// says we are over, skip the cache and decode into the per-call
+			// scratch instead -- slower per call, but residency stays bounded.
+			else if (!ccv_nnc_vram_over_budget(w_count + w_scale_rows * sizeof(__half)) &&
+				_ccv_nnc_int8_cache_reserve(w_key, w_count, w_params.reserved, w_row_len, w_subtype, transpose_w, w_scale_rows, (void**)&w_i8, (void**)&w_scale))
 				cache_reserved = 1;
 			else
 			{

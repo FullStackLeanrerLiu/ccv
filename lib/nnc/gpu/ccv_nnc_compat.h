@@ -60,6 +60,12 @@ typedef struct {
 
 // Misc.
 CCV_WARN_UNUSED(int) ccv_nnc_gpu_device_count(void);
+// VRAM budget accounting.  CCV_VRAM_BUDGET_MB sets the budget in MiB (default
+// total - 512 MiB headroom); CCV_VRAM_DIAG=1 logs every guarded site.
+CCV_WARN_UNUSED(size_t) ccv_nnc_vram_used_bytes(void);
+CCV_WARN_UNUSED(size_t) ccv_nnc_vram_budget_bytes(void);
+CCV_WARN_UNUSED(int) ccv_nnc_vram_over_budget(const size_t extra_bytes);
+void ccv_nnc_vram_report(const char* const site, const size_t need_bytes);
 CCV_WARN_UNUSED(ccv_nnc_cuda_device_prop_t) ccv_nnc_gpu_device_props(void);
 CCV_WARN_UNUSED(size_t) ccv_nnc_compat_qx_dense_data_size(const ccv_nnc_tensor_param_t params);
 void ccv_nnc_compat_depalettize(const void* input, const int datatype, const size_t input_length, const int qbits, const int number_in_blocks, void* output, const size_t output_length, ccv_nnc_stream_context_t* const stream_context);

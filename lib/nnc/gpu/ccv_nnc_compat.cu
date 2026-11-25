@@ -1,4 +1,6 @@
 #include "ccv_nnc_compat.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include <cufile.h> // For GPUDirect Storage
 extern "C" {
 #include <sys/mman.h>
@@ -578,6 +580,90 @@ ccv_nnc_stream_context_t* ccv_nnc_init_stream_context(ccv_nnc_stream_context_t* 
 	return (ccv_nnc_stream_context_t*)stream_compat;
 }
 
+// ---------------------------------------------------------------------------
+// VRAM budget accounting (SM75 / 11.2 GB box).
+//
+// The resident set (text encoder 8.78 GB + DiT 4.12 GB + VAE 0.66 GB = 13.56 GB)
+// does not fit in 11.0 GB usable VRAM.  When it exceeds, WSL2/WDDM silently
+// pages tensors out to host memory and every later use pays a page-fault round
+// trip -- measured at ~30 MB/s effective (8.7 GB / 283.87 s), which shows up as
+// "100% util, 77 W" and turns a 6 s stage into 280 s.  Nothing in ccv can stop
+// another graph from staying resident, but it can keep an explicit budget so the
+// parts that *can* adapt (INT8 decode-cache admission, per-stage logging) ask
+// first instead of discovering it through paging.
+//
+//   CCV_VRAM_BUDGET_MB : budget in MiB, default = total - 512 MiB headroom.
+//   CCV_VRAM_DIAG=1    : log every guarded site with used/free numbers.
+// ---------------------------------------------------------------------------
+static size_t s_ccv_nnc_vram_total = 0;
+static size_t s_ccv_nnc_vram_budget = 0;
+static int s_ccv_nnc_vram_inited = 0;
+static int s_ccv_nnc_vram_diag = 0;
+
+static void _ccv_nnc_vram_ensure_init(void)
+{
+	if (s_ccv_nnc_vram_inited)
+		return;
+	s_ccv_nnc_vram_inited = 1;
+	size_t free_bytes = 0, total_bytes = 0;
+	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
+		return;
+	s_ccv_nnc_vram_total = total_bytes;
+	const char* const env = getenv("CCV_VRAM_BUDGET_MB");
+	const long long mb = env ? atoll(env) : 0;
+	size_t budget = mb > 0 ? (size_t)mb * 1024 * 1024 : 0;
+	if (!budget)
+		budget = total_bytes > (size_t)512 * 1024 * 1024 ? total_bytes - (size_t)512 * 1024 * 1024 : total_bytes;
+	if (budget > total_bytes)
+		budget = total_bytes;
+	s_ccv_nnc_vram_budget = budget;
+	s_ccv_nnc_vram_diag = getenv("CCV_VRAM_DIAG") ? 1 : 0;
+	fprintf(stderr, "[VRAM] total=%dMB budget=%dMB\n", (int)(total_bytes >> 20), (int)(budget >> 20));
+}
+
+size_t ccv_nnc_vram_used_bytes(void)
+{
+	_ccv_nnc_vram_ensure_init();
+	size_t free_bytes = 0, total_bytes = 0;
+	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
+		return 0;
+	return total_bytes - free_bytes;
+}
+
+size_t ccv_nnc_vram_budget_bytes(void)
+{
+	_ccv_nnc_vram_ensure_init();
+	return s_ccv_nnc_vram_budget;
+}
+
+int ccv_nnc_vram_over_budget(const size_t extra_bytes)
+{
+	_ccv_nnc_vram_ensure_init();
+	if (!s_ccv_nnc_vram_total)
+		return 0;
+	size_t free_bytes = 0, total_bytes = 0;
+	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
+		return 0;
+	const size_t headroom = (size_t)512 * 1024 * 1024;
+	if (extra_bytes + headroom > free_bytes)
+		return 1;
+	return (total_bytes - free_bytes) + extra_bytes > s_ccv_nnc_vram_budget;
+}
+
+void ccv_nnc_vram_report(const char* const site, const size_t need_bytes)
+{
+	_ccv_nnc_vram_ensure_init();
+	size_t free_bytes = 0, total_bytes = 0;
+	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
+		return;
+	const int over = ccv_nnc_vram_over_budget(need_bytes);
+	if (!over && !s_ccv_nnc_vram_diag)
+		return;
+	fprintf(stderr, "[VRAM] %s need=%dMB used=%dMB free=%dMB budget=%dMB %s\n",
+		site, (int)(need_bytes >> 20), (int)((total_bytes - free_bytes) >> 20),
+		(int)(free_bytes >> 20), (int)(s_ccv_nnc_vram_budget >> 20), over ? "OVER" : "ok");
+}
+
 void* ccv_nnc_stream_compat_get_workspace(const ccv_nnc_stream_context_t* const stream_context, const size_t workspace_size, const int mem)
 {
 	if (workspace_size <= 0)
@@ -599,6 +685,9 @@ void* ccv_nnc_stream_compat_get_workspace(const ccv_nnc_stream_context_t* const 
 		ccv_nnc_stream_context_device_local_t* const device_local = _ccv_nnc_stream_compat_device_local(stream_compat);
 		if (device_local->workspace_size >= workspace_size)
 			return device_local->workspace;
+		// Growing the persistent per-stream pool is the moment where residency
+		// crosses the budget on this box, so account it here.
+		ccv_nnc_vram_report("workspace", workspace_size);
 		int device_id;
 		CUDA_ENFORCE(cudaGetDevice(&device_id));
 		device_id = cudevicereversemap(device_id);

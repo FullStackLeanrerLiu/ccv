@@ -100,7 +100,20 @@ int ccv_cnnp_model_read(void* const handle, const char* const name, const ccv_nn
 		const int device_id = CCV_TENSOR_GET_DEVICE_ID(info.type);
 		if (compiled_data->tensors.parameters[i]) // Cannot be a shared parameter to read.
 			{ assert(!((uintptr_t)compiled_data->tensors.parameters[i] & (uintptr_t)1)); }
-		if (_model_tensor_read(model_out, conn, internal_name, options, info, compiled_data->tensors.parameters + i) == CCV_IO_FINAL)
+		const int read_result = _model_tensor_read(model_out, conn, internal_name, options, info, compiled_data->tensors.parameters + i);
+		{
+			static int s_read_ok = 0, s_read_fail = 0;
+			const int trace = getenv("CCV_READ_TRACE") ? 1 : 0;
+			if (read_result == CCV_IO_FINAL)
+				++s_read_ok;
+			else
+				++s_read_fail;
+			if (trace && (read_result != CCV_IO_FINAL || i < 3))
+				fprintf(stderr, "[READ] %s %s ok=%d fail=%d\n", read_result == CCV_IO_FINAL ? "ok" : "MISS", internal_name, s_read_ok, s_read_fail);
+			else if (trace && ((s_read_ok + s_read_fail) % 64) == 0)
+				fprintf(stderr, "[READ] progress ok=%d fail=%d last=%s\n", s_read_ok, s_read_fail, internal_name);
+		}
+		if (read_result == CCV_IO_FINAL)
 		{
 			init_v[d >> 5] |= (1u << (d & 0x1f));
 			// Create this tensor for other data parallel allocations.

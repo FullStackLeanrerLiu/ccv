@@ -869,6 +869,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				bias ? 1 : 0, bias ? bias->info.datatype : 0, _ccv_nnc_gemm_int8_min_m(),
 				(a_cols % 4 == 0) ? 1 : 0, (b_cols % 4 == 0) ? 1 : 0,
 				(unsigned long long)a_cols * (unsigned long long)w_cols, _ccv_nnc_gemm_int8_min_tile());
+	}
 	if (use_int8_gemm)
 	{
 		cudaStream_t stream = ccv_nnc_stream_context_get_stream(stream_context);

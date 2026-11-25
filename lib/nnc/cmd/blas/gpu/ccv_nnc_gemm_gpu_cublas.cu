@@ -310,6 +310,23 @@ static void _ccv_nnc_int8_cache_commit(void)
 // (decode K*N weights, quantize M*K activations) that only amortizes once M is
 // large enough; below it cuBLAS FP16 is strictly faster.  Kept env-tunable so it
 // can be calibrated per checkpoint family.
+// INT32 accumulator tile budget in MB: c_i32 is N*M*4 bytes (679 MB at
+// 13824 tokens x N=12288) and only one N-slice has to be live at a time, so
+// the GEMM is split along N and the epilogue consumes each slice in turn.
+// 0 disables tiling (single monolithic accumulation).
+static int _ccv_nnc_gemm_int8_c_tile_mb(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_INT8_C_TILE_MB");
+		cached = v ? atoi(v) : 128;
+		if (cached < 0)
+			cached = 0;
+	}
+	return cached;
+}
+
 static int _ccv_nnc_gemm_int8_min_m(void)
 {
 	static int cached = -1;
@@ -346,7 +363,7 @@ static __global__ void _ccv_nnc_gemm_i8_rowwrite(const half* const __restrict__ 
 
 // Epilogue: out[j][i] = C_int32[j][i] * a_scale[j] * w_scale[i] (+ bias[i]),
 // where j indexes activation rows and i indexes output features (cols).
-static __global__ void _ccv_nnc_gemm_i8_epilogue(const int* const __restrict__ c_i32, const __half* const __restrict__ a_scale, const __half* const __restrict__ w_scale, const __half* const __restrict__ bias, const int rows, const int cols, __half* const __restrict__ out)
+static __global__ void _ccv_nnc_gemm_i8_epilogue(const int* const __restrict__ c_i32, const __half* const __restrict__ a_scale, const __half* const __restrict__ w_scale, const __half* const __restrict__ bias, const int rows, const int cols, const int out_cols, __half* const __restrict__ out)
 {
 	CUDA_1D_KERNEL_LOOP(o, (size_t)rows * cols)
 	{
@@ -355,7 +372,7 @@ static __global__ void _ccv_nnc_gemm_i8_epilogue(const int* const __restrict__ c
 		float v = (float)c_i32[o] * __half2float(a_scale[j]) * __half2float(w_scale[i]);
 		if (bias)
 			v += __half2float(bias[i]);
-		out[o] = __float2half(v);
+		out[(size_t)j * (size_t)out_cols + i] = __float2half(v);
 	}
 }
 
@@ -425,7 +442,7 @@ static __global__ void _ccv_nnc_gemm_i8_rowwrite_v(const __half* const __restric
 
 // Vectorized epilogue (cols % 8 == 0): 8 INT32 in (2 x 16 B) and 8 halves out
 // (1 x 16 B) per thread, so the M*N traffic is full-width instead of scalar.
-static __global__ void _ccv_nnc_gemm_i8_epilogue_v(const int* const __restrict__ c_i32, const __half* const __restrict__ a_scale, const __half* const __restrict__ w_scale, const __half* const __restrict__ bias, const int rows, const int cols, __half* const __restrict__ out)
+static __global__ void _ccv_nnc_gemm_i8_epilogue_v(const int* const __restrict__ c_i32, const __half* const __restrict__ a_scale, const __half* const __restrict__ w_scale, const __half* const __restrict__ bias, const int rows, const int cols, const int out_cols, __half* const __restrict__ out)
 {
 	const int chunks_per_row = cols >> 3;
 	const size_t chunks = (size_t)rows * chunks_per_row;
@@ -458,7 +475,7 @@ static __global__ void _ccv_nnc_gemm_i8_epilogue_v(const int* const __restrict__
 			o[2] = __hadd2(o[2], b2);
 			o[3] = __hadd2(o[3], b3);
 		}
-		__half2* const dst = (__half2*)(out + (size_t)row * (size_t)cols + col0);
+		__half2* const dst = (__half2*)(out + (size_t)row * (size_t)out_cols + col0);
 		dst[0] = o[0]; dst[1] = o[1]; dst[2] = o[2]; dst[3] = o[3];
 	}
 }
@@ -675,6 +692,23 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		const size_t a_count = (size_t)a_rows * a_cols; // M*K
 		const size_t w_count = (size_t)w_rows * w_cols; // K*N
 		const size_t b_count = (size_t)b_rows * b_cols; // M*N
+		// Tile the output-feature dimension: the INT32 accumulator only has to
+		// hold one N-slice at a time, cutting c_i32 from N*M*4 to tile*M*4.
+		int c_tile_n = b_cols;
+		{
+			const int mb = _ccv_nnc_gemm_int8_c_tile_mb();
+			if (mb > 0 && (size_t)b_cols * (size_t)b_rows * 4 > ((size_t)mb << 20))
+			{
+				c_tile_n = (int)(((size_t)mb << 20) / ((size_t)b_rows * 4));
+				c_tile_n = (c_tile_n / 128) * 128;
+				if (c_tile_n < 128)
+					c_tile_n = 128;
+				// Keep the slices exact so no ragged tail has to be handled.
+				if (c_tile_n > b_cols || b_cols % c_tile_n != 0)
+					c_tile_n = b_cols;
+			}
+		}
+		const size_t c_count = (size_t)b_rows * (size_t)c_tile_n;
 		// scratch layout: [cublas | a_i8(MK) | w_i8(KN) | c_i32(4MN) | a_scale(2M) | w_scale(2N) | row_max(4M)]
 		// each section is padded to a 4-byte boundary so the int32 buffers stay aligned.
 		// H256-packed weights need a rotated activation, but the rotation is folded into
@@ -683,13 +717,13 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		size_t scratch_off = cublas_size;
 		const size_t scratch_size = cublas_size +
 			(((a_count + 15) & ~(size_t)15) + 16) + ((w_count + 3) & ~(size_t)3) +
-			((b_count * 4 + 3) & ~(size_t)3) + ((a_rows * sizeof(__half) + 3) & ~(size_t)3) +
+			((c_count * 4 + 3) & ~(size_t)3) + ((a_rows * sizeof(__half) + 3) & ~(size_t)3) +
 			((w_cols * sizeof(__half) + 3) & ~(size_t)3) + ((a_rows * sizeof(int) + 3) & ~(size_t)3) + a_rot_size;
 		void* const scratch = ccv_nnc_stream_context_get_workspace(stream_context, scratch_size, CCV_TENSOR_GPU_MEMORY);
 		scratch_off = (scratch_off + 15) & ~(size_t)15;
 		int8_t* const a_i8 = (int8_t*)((unsigned char*)scratch + scratch_off); scratch_off += (a_count + 15) & ~(size_t)15;
 		int8_t* const w_i8_scratch = (int8_t*)((unsigned char*)scratch + scratch_off); scratch_off += (w_count + 3) & ~(size_t)3;
-		int* const c_i32 = (int*)((unsigned char*)scratch + scratch_off); scratch_off += (b_count * 4 + 3) & ~(size_t)3;
+		int* const c_i32 = (int*)((unsigned char*)scratch + scratch_off); scratch_off += (c_count * 4 + 3) & ~(size_t)3;
 		__half* const a_scale = (__half*)((unsigned char*)scratch + scratch_off); scratch_off += (a_rows * sizeof(__half) + 3) & ~(size_t)3;
 		__half* const w_scale_scratch = (__half*)((unsigned char*)scratch + scratch_off); scratch_off += (w_cols * sizeof(__half) + 3) & ~(size_t)3;
 		int* const row_max = (int*)((unsigned char*)scratch + scratch_off); scratch_off += (a_rows * sizeof(int) + 3) & ~(size_t)3;
@@ -784,18 +818,26 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			ccv_nnc_stream_context_set_cublas_workspace(cublas, stream_context, cublas_size);
 			static const int one_i32 = 1;
 			static const int zero_i32 = 0;
-			if (!(s_skip_mask & 8))
-				CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, b_cols, b_rows, a_cols, &one_i32, w_i8, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, b_rows_inc, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+			const __half* const bias_f16 = bias ? (const __half*)bias->data.f16 : 0;
+			const int epi_vec = (c_tile_n % 8 == 0) && (b_cols % 8 == 0) && (((size_t)c_i32 & 15) == 0) && (((size_t)w_scale & 15) == 0) &&
+				(((size_t)bias_f16 & 15) == 0 || bias_f16 == 0) && (((size_t)b->data.f16 & 15) == 0);
+			for (int n0 = 0; n0 < b_cols; n0 += c_tile_n)
 			{
-				const __half* const bias_f16 = bias ? (const __half*)bias->data.f16 : 0;
-				const int epi_vec = (b_cols % 8 == 0) && (((size_t)c_i32 & 15) == 0) && (((size_t)w_scale & 15) == 0) &&
-					(((size_t)bias_f16 & 15) == 0 || bias_f16 == 0) && (((size_t)b->data.f16 & 15) == 0);
-				if (epi_vec)
+				const int tn = (n0 + c_tile_n <= b_cols) ? c_tile_n : (b_cols - n0);
+				// A slice starts n0 output features into the weight matrix; when the
+				// weight is stored transposed the feature index is the outer dim.
+				const size_t a_off = transpose_w ? (size_t)n0 * (size_t)lda_inc : (size_t)n0;
+				if (!(s_skip_mask & 8))
+					CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, tn, b_rows, a_cols, &one_i32, (const int8_t*)w_i8 + a_off, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, b_rows_inc, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+				const __half* const w_tile = w_scale + n0;
+				const __half* const bias_tile = bias_f16 ? bias_f16 + n0 : 0;
+				__half* const out_tile = (__half*)b->data.f16 + n0;
+				if (epi_vec && (tn % 8 == 0))
 				{
-					const int chunks = (int)((b_count >> 3) + 255) / 256;
-					_ccv_nnc_gemm_i8_epilogue_v<<<chunks < 65535 ? chunks : 65535, 256, 0, stream>>>(c_i32, a_scale, w_scale, bias_f16, b_rows, b_cols, (__half*)b->data.f16);
+					const size_t chunks = ((size_t)b_rows * (size_t)(tn >> 3) + 255) / 256;
+					_ccv_nnc_gemm_i8_epilogue_v<<<chunks < 65535 ? chunks : 65535, 256, 0, stream>>>(c_i32, a_scale, w_tile, bias_tile, b_rows, tn, b_cols, out_tile);
 				} else {
-					_ccv_nnc_gemm_i8_epilogue<<<CUDA_GET_BLOCKS(b_count), CUDA_NUM_THREADS, 0, stream>>>(c_i32, a_scale, w_scale, bias_f16, b_rows, b_cols, (__half*)b->data.f16);
+					_ccv_nnc_gemm_i8_epilogue<<<CUDA_GET_BLOCKS((size_t)b_rows * (size_t)tn), CUDA_NUM_THREADS, 0, stream>>>(c_i32, a_scale, w_tile, bias_tile, b_rows, tn, b_cols, out_tile);
 				}
 			}
 			if (diag8)
@@ -814,9 +856,9 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 					s_diag_call = v ? (atoi(v) != 0) : 0;
 				}
 				if (s_diag_call)
-					fprintf(stderr, "[GEMM-DIAG] INT8 GEMM: M=%d K=%d N=%d subtype=0x%03x format=0x%x h256=%d cache=%s pool_used=%zuMB hits=%ld misses=%ld\n", b_rows, a_cols, b_cols, w_subtype, w_params.reserved, w_h256,
+					fprintf(stderr, "[GEMM-DIAG] INT8 GEMM: M=%d K=%d N=%d subtype=0x%03x format=0x%x h256=%d cache=%s pool_used=%zuMB hits=%ld misses=%ld ctile=%d c_i32=%zuMB\n", b_rows, a_cols, b_cols, w_subtype, w_params.reserved, w_h256,
 						cache_hit ? "hit" : (cache_reserved ? "miss" : "off"),
-						_ccv_nnc_int8_cache_state.used >> 20, _ccv_nnc_int8_cache_state.hits, _ccv_nnc_int8_cache_state.misses);
+						_ccv_nnc_int8_cache_state.used >> 20, _ccv_nnc_int8_cache_state.hits, _ccv_nnc_int8_cache_state.misses, c_tile_n, (c_count * 4) >> 20);
 			}
 			return CCV_NNC_EXEC_SUCCESS;
 		}

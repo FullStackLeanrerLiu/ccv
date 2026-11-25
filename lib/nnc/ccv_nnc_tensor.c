@@ -3,6 +3,7 @@
 #include "ccv_nnc_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <execinfo.h>
 #ifdef HAVE_CUDA
 #include "gpu/ccv_nnc_compat.h"
 #elif defined(HAVE_MPS)
@@ -31,6 +32,18 @@ static void _ccv_nnc_vram_trace_log(const char* const op, const size_t size, con
 	fprintf(stderr, "[VRAM-TRACE] %s size=%dMB dtype=0x%x dims=%d,%d,%d,%d used=%dMB budget=%dMB\n",
 		op, (int)(size >> 20), params.datatype, params.dim[0], params.dim[1], params.dim[2], params.dim[3],
 		(int)(used_bytes >> 20), (int)(budget_bytes >> 20));
+	if (getenv("CCV_VRAM_BT") && size >= ((size_t)16 << 20))
+	{
+		void* bt[14];
+		const int n = backtrace(bt, 14);
+		char** const syms = backtrace_symbols(bt, n);
+		if (syms)
+		{
+			for (int i = 1; i < n; i++)
+				fprintf(stderr, "[VRAM-BT] %s\n", syms[i]);
+			ccfree(syms);
+		}
+	}
 }
 #endif
 #include <fcntl.h>

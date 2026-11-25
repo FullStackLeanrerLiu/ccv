@@ -704,6 +704,17 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 #endif
 	} else {
 		// If it is QX, we need to have a custom decoder to decode properly.
+#if defined(HAVE_CUDA)
+		{
+			const char* const tio = getenv("CCV_TENSOR_IO_DIAG");
+			if (tio && atoi(tio) != 0)
+				fprintf(stderr, "[TIO] %s dt=0x%x out_dt=0x%x nd=%d dim=%d,%d,%d,%d decode=%d gpu=%d\n",
+					name, datatype, tensor_params.datatype, ccv_nnc_tensor_nd(tensor_params.dim),
+					tensor_params.dim[0], tensor_params.dim[1], tensor_params.dim[2], tensor_params.dim[3],
+					(options && options->decode) ? 1 : 0,
+					(CCV_TENSOR_GET_MEMORY(tensor_params.type) == CCV_TENSOR_GPU_MEMORY) ? 1 : 0);
+		}
+#endif
 		if (datatype != tensor_params.datatype)
 			{ assert(options && options->decode); }
 		size_t data_size = ccv_nnc_tensor_data_size(tensor_params);

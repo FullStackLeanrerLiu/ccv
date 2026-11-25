@@ -345,6 +345,8 @@ static int _ccv_nnc_gemm_stats_on(void)
 static cudaEvent_t _ccv_nnc_gemm_stats_ev[2] = { 0, 0 };
 static double _ccv_nnc_gemm_stats_total_ms = 0;
 static long _ccv_nnc_gemm_stats_calls = 0;
+static long _ccv_nnc_gemm_stats_fp16_calls = 0;
+static double _ccv_nnc_gemm_stats_fp16_deq_mb = 0;
 
 static void _ccv_nnc_gemm_stats_begin(void)
 {
@@ -913,6 +915,14 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 int8_fallback:;
 		// decode returned nonzero (unexpected with the q6p/q8p gate) -> fall
 		// through to the regular FP16 decode path below.
+	}
+	if (_ccv_nnc_gemm_stats_on())
+	{
+		++_ccv_nnc_gemm_stats_fp16_calls;
+		_ccv_nnc_gemm_stats_fp16_deq_mb += (double)(a_data_size + w_data_size) / 1048576.0;
+		if ((_ccv_nnc_gemm_stats_fp16_calls % 32) == 0)
+			fprintf(stderr, "[GEMM-STATS] fp16-fallback calls=%ld qx-dequant=%.0fMB (int8 calls=%ld gemm_ms=%.1f) last: M=%d K=%d N=%d\n",
+				_ccv_nnc_gemm_stats_fp16_calls, _ccv_nnc_gemm_stats_fp16_deq_mb, _ccv_nnc_gemm_stats_calls, _ccv_nnc_gemm_stats_total_ms, b_rows, a_cols, b_cols);
 	}
 	void* workspace = 0;
 	if (a_data_size + w_data_size > 0)

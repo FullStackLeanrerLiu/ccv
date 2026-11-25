@@ -384,7 +384,39 @@ static int _ccv_nnc_scaled_dot_product_attention_forw(const ccv_nnc_cmd_t cmd, c
 		}
 	}
 	// --- END DIAG(2) ---
+	// --- STATS: attribute attention time to compare against the GEMM budget ---
+	static int s_sdpa_stats = -1;
+	static cudaEvent_t s_sdpa_ev[2] = { 0, 0 };
+	static double s_sdpa_total_ms = 0;
+	static long s_sdpa_calls = 0;
+	if (s_sdpa_stats < 0)
+	{
+		const char* const v = getenv("CCV_SDPA_STATS");
+		s_sdpa_stats = v ? (atoi(v) != 0) : 0;
+	}
+	const int sdpa_stats_on = s_sdpa_stats && !weights;
+	if (sdpa_stats_on)
+	{
+		if (s_sdpa_ev[0] == 0)
+		{
+			cudaEventCreate(&s_sdpa_ev[0]);
+			cudaEventCreate(&s_sdpa_ev[1]);
+		}
+		cudaEventRecord(s_sdpa_ev[0]);
+	}
 	run_mha_fwd(params, stream, false);
+	if (sdpa_stats_on)
+	{
+		float ms = 0;
+		cudaEventRecord(s_sdpa_ev[1]);
+		cudaEventSynchronize(s_sdpa_ev[1]);
+		cudaEventElapsedTime(&ms, s_sdpa_ev[0], s_sdpa_ev[1]);
+		s_sdpa_total_ms += ms;
+		++s_sdpa_calls;
+		if ((s_sdpa_calls % 32) == 0)
+			fprintf(stderr, "[SDPA-STATS] calls=%ld total=%.1fms avg=%.3fms D=%d R=%d C=%d Hq=%d splits=%d\n",
+				s_sdpa_calls, s_sdpa_total_ms, s_sdpa_total_ms / (double)s_sdpa_calls, D, R, C, Hq, params.num_splits);
+	}
 	CUDA_ENFORCE(cudaGetLastError());
 	if (weights)
 	{

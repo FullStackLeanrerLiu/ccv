@@ -320,11 +320,54 @@ static int _ccv_nnc_gemm_int8_c_tile_mb(void)
 	if (cached < 0)
 	{
 		const char* const v = getenv("CCV_GEMM_INT8_C_TILE_MB");
-		cached = v ? atoi(v) : 128;
+		cached = v ? atoi(v) : 0;
 		if (cached < 0)
 			cached = 0;
 	}
 	return cached;
+}
+
+// Wall-clock attribution for the INT8 GEMM path: with CCV_GEMM_STATS=1 each
+// fused GEMM + epilogue is bracketed by CUDA events and the accumulated time
+// is printed periodically, so the step budget can be split between this path
+// and everything else (attention, weight streaming, normalization).
+static int _ccv_nnc_gemm_stats_on(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_STATS");
+		cached = v ? (atoi(v) != 0) : 0;
+	}
+	return cached;
+}
+
+static cudaEvent_t _ccv_nnc_gemm_stats_ev[2] = { 0, 0 };
+static double _ccv_nnc_gemm_stats_total_ms = 0;
+static long _ccv_nnc_gemm_stats_calls = 0;
+
+static void _ccv_nnc_gemm_stats_begin(void)
+{
+	if (_ccv_nnc_gemm_stats_ev[0] == 0)
+	{
+		cudaEventCreate(&_ccv_nnc_gemm_stats_ev[0]);
+		cudaEventCreate(&_ccv_nnc_gemm_stats_ev[1]);
+	}
+	cudaEventRecord(_ccv_nnc_gemm_stats_ev[0]);
+}
+
+static void _ccv_nnc_gemm_stats_end(const int b_rows, const int a_cols, const int b_cols, const int c_tile_n)
+{
+	float ms = 0;
+	cudaEventRecord(_ccv_nnc_gemm_stats_ev[1]);
+	cudaEventSynchronize(_ccv_nnc_gemm_stats_ev[1]);
+	cudaEventElapsedTime(&ms, _ccv_nnc_gemm_stats_ev[0], _ccv_nnc_gemm_stats_ev[1]);
+	_ccv_nnc_gemm_stats_total_ms += ms;
+	++_ccv_nnc_gemm_stats_calls;
+	if ((_ccv_nnc_gemm_stats_calls % 64) == 0)
+		fprintf(stderr, "[GEMM-STATS] calls=%ld total=%.1fms avg=%.3fms last: M=%d K=%d N=%d tile=%d\n",
+			_ccv_nnc_gemm_stats_calls, _ccv_nnc_gemm_stats_total_ms,
+			_ccv_nnc_gemm_stats_total_ms / (double)_ccv_nnc_gemm_stats_calls, b_rows, a_cols, b_cols, c_tile_n);
 }
 
 static int _ccv_nnc_gemm_int8_min_m(void)
@@ -818,6 +861,9 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			ccv_nnc_stream_context_set_cublas_workspace(cublas, stream_context, cublas_size);
 			static const int one_i32 = 1;
 			static const int zero_i32 = 0;
+			const int stats_on = _ccv_nnc_gemm_stats_on();
+			if (stats_on)
+				_ccv_nnc_gemm_stats_begin();
 			const __half* const bias_f16 = bias ? (const __half*)bias->data.f16 : 0;
 			const int epi_vec = (c_tile_n % 8 == 0) && (b_cols % 8 == 0) && (((size_t)c_i32 & 15) == 0) && (((size_t)w_scale & 15) == 0) &&
 				(((size_t)bias_f16 & 15) == 0 || bias_f16 == 0) && (((size_t)b->data.f16 & 15) == 0);
@@ -840,6 +886,8 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 					_ccv_nnc_gemm_i8_epilogue<<<CUDA_GET_BLOCKS((size_t)b_rows * (size_t)tn), CUDA_NUM_THREADS, 0, stream>>>(c_i32, a_scale, w_tile, bias_tile, b_rows, tn, b_cols, out_tile);
 				}
 			}
+			if (stats_on)
+				_ccv_nnc_gemm_stats_end(b_rows, a_cols, b_cols, c_tile_n);
 			if (diag8)
 			{
 				const cudaError_t e = cudaDeviceSynchronize();

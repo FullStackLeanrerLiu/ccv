@@ -2224,7 +2224,11 @@ int ccv_nnc_compat_decode_qx_int8_colwise(const void* input, const ccv_nnc_tenso
 	// cannot be decoded; q8 needs a valid block size.  Bail out (caller falls
 	// back to the FP16 decode path) rather than producing wrong results.
 	if (number_in_blocks <= 0 || (qbits == 6 && (number_in_blocks % 4 != 0 || count % number_in_blocks != 0)) || (qbits == 8 && count % number_in_blocks != 0))
+	{
+		if (getenv("CCV_GEMM_INT8_DIAG"))
+			fprintf(stderr, "[QX-I8-BAIL2] count=%zu blocks=%d qbits=%d row_len=%zu (block/count mismatch)\n", count, number_in_blocks, qbits, row_len);
 		return -1;
+	}
 	const size_t col_count = scale_along_rows ? ((count + row_len - 1) / row_len) : row_len;
 	cudaStream_t stream = ccv_nnc_stream_context_get_stream(stream_context);
 	int* const col_max_bits = (int*)ccv_nnc_stream_context_get_workspace(stream_context, col_count * sizeof(int), CCV_TENSOR_GPU_MEMORY);

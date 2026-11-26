@@ -708,8 +708,12 @@ static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_b
 	size_t free_bytes = 0, total_bytes = 0;
 	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
 		return;
-	// WDDM paging starts as soon as the free list gets thin, so both conditions matter:
-	// the request has to fit in what is actually free *and* stay under the absolute cap.
+	// WDDM paging starts as soon as an allocation can no longer be served from what is
+	// actually free, so the free list is the only hard boundary.  The cap is a *budget*,
+	// not a physical fact: with a resident 8.6 GiB text encoder the card keeps ~1 GiB free,
+	// and the old test aborted a <1 MiB allocation because the accounting said
+	// 10219 > 10200 while 1044 MiB were genuinely free.  Crossing the budget is reported
+	// below and allowed; only crossing physical free is fatal.
 	const size_t headroom = (size_t)512 * 1024 * 1024;
 	const size_t used = total_bytes - free_bytes;
 	// reclaim_bytes is the resident block this call is about to release (the per-stream
@@ -718,7 +722,7 @@ static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_b
 	// extra pool, so the process aborted on its second generation.
 	const size_t used_after = used > reclaim_bytes ? used - reclaim_bytes : 0;
 	const size_t free_after = free_bytes + reclaim_bytes;
-	if (need_bytes + headroom <= free_after && used_after + need_bytes <= s_ccv_nnc_vram_cap)
+	if (need_bytes + headroom <= free_after)
 	{
 		if (reclaim_bytes > 0)
 			fprintf(stderr, "[VRAM] grow site=%s net=%ldMB reclaim=%ldMB used=%ldMB->%ldMB free=%ldMB->%ldMB cap=%ldMB\n",

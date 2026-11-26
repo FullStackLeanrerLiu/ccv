@@ -698,7 +698,7 @@ static void _ccv_nnc_vram_hard_init(void)
 		(int)(s_ccv_nnc_vram_cap >> 20), (int)(s_ccv_nnc_vram_total >> 20));
 }
 
-void ccv_nnc_vram_guard(const char* const site, const size_t need_bytes)
+static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_bytes, const size_t reclaim_bytes)
 {
 	if (need_bytes == 0)
 		return;
@@ -712,13 +712,38 @@ void ccv_nnc_vram_guard(const char* const site, const size_t need_bytes)
 	// the request has to fit in what is actually free *and* stay under the absolute cap.
 	const size_t headroom = (size_t)512 * 1024 * 1024;
 	const size_t used = total_bytes - free_bytes;
-	if (need_bytes + headroom <= free_bytes && used + need_bytes <= s_ccv_nnc_vram_cap)
+	// reclaim_bytes is the resident block this call is about to release (the per-stream
+	// workspace pool being replaced).  Charging the outgoing block and the incoming
+	// request at the same time made the first *warm* request look like it needed a whole
+	// extra pool, so the process aborted on its second generation.
+	const size_t used_after = used > reclaim_bytes ? used - reclaim_bytes : 0;
+	const size_t free_after = free_bytes + reclaim_bytes;
+	if (need_bytes + headroom <= free_after && used_after + need_bytes <= s_ccv_nnc_vram_cap)
+	{
+		if (reclaim_bytes > 0)
+			fprintf(stderr, "[VRAM] grow site=%s net=%ldMB reclaim=%ldMB used=%ldMB->%ldMB free=%ldMB->%ldMB cap=%ldMB\n",
+				(site ? site : "?"), (long)(need_bytes >> 20), (long)(reclaim_bytes >> 20),
+				(long)(used >> 20), (long)((used_after + need_bytes) >> 20),
+				(long)(free_bytes >> 20), (long)((free_after - need_bytes) >> 20),
+				(long)(s_ccv_nnc_vram_cap >> 20));
 		return;
-	fprintf(stderr, "[VRAM-STOP] site=%s need=%dMB used=%dMB free=%dMB cap=%dMB -- refusing to over-commit (WDDM paging would freeze the host)\n",
-		(site ? site : "?"), (int)(need_bytes >> 20), (int)(used >> 20), (int)(free_bytes >> 20),
-		(int)(s_ccv_nnc_vram_cap >> 20));
+	}
+	fprintf(stderr, "[VRAM-STOP] site=%s net=%ldMB reclaim=%ldMB used=%ldMB->%ldMB free=%ldMB cap=%ldMB -- refusing to over-commit (WDDM paging would freeze the host)\n",
+		(site ? site : "?"), (long)(need_bytes >> 20), (long)(reclaim_bytes >> 20),
+		(long)(used >> 20), (long)((used_after + need_bytes) >> 20), (long)(free_bytes >> 20),
+		(long)(s_ccv_nnc_vram_cap >> 20));
 	fflush(stderr);
+	// Nothing is over-committed yet, so draining is cheap normally and keeps the WSL
+	// driver from being torn down with queued work still in flight.
+	cudaDeviceSynchronize();
 	abort();
+}
+
+// Public entry point keeps the original two-argument contract; the workspace pool
+// growth path below routes through the reclaim-aware variant instead.
+void ccv_nnc_vram_guard(const char* const site, const size_t need_bytes)
+{
+	_ccv_nnc_vram_guard_impl(site, need_bytes, 0);
 }
 
 void* ccv_nnc_stream_compat_get_workspace(const ccv_nnc_stream_context_t* const stream_context, const size_t workspace_size, const int mem)
@@ -744,7 +769,8 @@ void* ccv_nnc_stream_compat_get_workspace(const ccv_nnc_stream_context_t* const 
 			return device_local->workspace;
 		// Growing the persistent per-stream pool is the moment where residency
 		// crosses the budget on this box, so account it here.
-		ccv_nnc_vram_guard("workspace", workspace_size);
+		const size_t prev_workspace = device_local->workspace_size;
+		_ccv_nnc_vram_guard_impl("workspace", workspace_size - prev_workspace, prev_workspace);
 		ccv_nnc_vram_report("workspace", workspace_size);
 		int device_id;
 		CUDA_ENFORCE(cudaGetDevice(&device_id));
@@ -754,6 +780,16 @@ void* ccv_nnc_stream_compat_get_workspace(const ccv_nnc_stream_context_t* const 
 			CUDA_ENFORCE(cudaFree(device_local->workspace));
 		device_local->workspace = 0;
 		device_local->workspace = cumalloc(device_id, workspace_size);
+		if (!device_local->workspace)
+		{
+			// Otherwise the first kernel touching this workspace writes through NULL, which
+			// shows up as a driver-level fault rather than a diagnosable allocation failure.
+			fprintf(stderr, "[VRAM-FAIL] workspace %ldMB alloc returned NULL (reclaimed %ldMB)\n",
+				(long)(workspace_size >> 20), (long)(prev_workspace >> 20));
+			fflush(stderr);
+			device_local->workspace_size = 0;
+			return 0;
+		}
 		if (!device_local->mp_hook)
 			device_local->mp_hook = curegmp(device_id, _ccv_nnc_device_local_drain, device_local) + 1;
 		return device_local->workspace;

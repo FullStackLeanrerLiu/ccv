@@ -9,6 +9,7 @@
 #include <tuple>
 
 extern "C" int ccv_cuda_is_sm8x(void);
+extern "C" int ccv_cuda_is_sm75(void);
 
 #define C10_CUDA_CHECK(EXPR)                                        \
   do {                                                              \

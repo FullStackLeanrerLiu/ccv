@@ -752,6 +752,12 @@ extern "C" int ccv_cuda_is_sm8x(void)
 	return props.major == 8 && props.minor > 0;
 }
 
+extern "C" int ccv_cuda_is_sm75(void)
+{
+	const ccv_nnc_cuda_device_prop_t props = ccv_nnc_gpu_device_props();
+	return props.major == 7 && props.minor == 5;
+}
+
 ccv_nnc_stream_context_t* ccv_nnc_init_stream_context(ccv_nnc_stream_context_t* const stream_context)
 {
 	assert(CCV_STREAM_GET_CONTEXT(((int*)stream_context)[0]) == CCV_STREAM_CONTEXT_GPU);

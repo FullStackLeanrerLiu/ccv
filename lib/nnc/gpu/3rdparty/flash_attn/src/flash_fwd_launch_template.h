@@ -4,9 +4,27 @@
 
 #pragma once
 
+#include <stdlib.h>
+
 #include "static_switch.h"
 #include "flash.h"
 #include "flash_fwd_kernel.h"
+
+// Turing has 64 KB of shared memory per SM.  The 128 x 64 tile for head dim 128
+// needs exactly that much (Q 32 KB + K 16 KB + V 16 KB), so one CTA fits and four
+// warps have to hide the MMA latency on their own -- about 12.5% occupancy.  A
+// 64 x 32 tile needs 32 KB (Q 16 + K 8 + V 8) and therefore two CTAs per SM.
+// Smaller K blocks mean more softmax rescaling per token, so which tile wins is
+// something only the card can answer: the split tile stays opt-in until measured.
+static int ccv_flash_tile_sm75(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char* const v = getenv("CCV_FA_TILE_SM75");
+        cached = v ? (atoi(v) != 0) : 0;
+    }
+    return cached;
+}
 
 // Determine if the architecture supports FLASH and define a macro to handle parameter modifiers.
 // The FlashAttention kernel_traits carry an SM75_16x8x8 FP16 (Turing Tensor Core) fallback for
@@ -240,6 +258,9 @@ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
                     } else {
                         run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
                     }
+                } else if (ccv_cuda_is_sm75() && ccv_flash_tile_sm75()) {
+                    // CCV_FA_TILE_SM75=1: 64 x 32, two CTAs per SM on Turing.
+                    run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 32, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
                 } else {
                     run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 128, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
                 }

@@ -260,8 +260,10 @@ static struct {
 	int n;
 	long hits;
 	long misses;
+	long streamed;			/* weights that did not fit the pool and were decoded from scratch */
+	int streamed_entries;
 	int failed;
-} _ccv_nnc_int8_cache_state = { 0, 0, 0, {{0}}, 0, 0, 0, 0 };
+} _ccv_nnc_int8_cache_state = { 0, 0, 0, {{0}}, 0, 0, 0, 0, 0, 0 };
 
 static int _ccv_nnc_gemm_int8_cache_mb(void)
 {
@@ -272,6 +274,39 @@ static int _ccv_nnc_gemm_int8_cache_mb(void)
 		cached = v ? atoi(v) : 0;
 		if (cached < 0)
 			cached = 0;
+	}
+	return cached;
+}
+
+// Default sizing is "auto": the pool holds the *decoded* INT8 weights (1 byte per
+// parameter), which is what lets a step stop re-streaming the palette source.
+// A fixed MB per resolution never matched; sizing from the VRAM that is free when
+// the first weight is decoded does, and a failed cudaMalloc just disables it.
+#define CCV_INT8_CACHE_AUTO_MARGIN_MB 2048
+#define CCV_INT8_CACHE_MAX_POOL_PCT 65
+static int _ccv_nnc_gemm_int8_cache_auto(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_INT8_CACHE_MB");
+		cached = (!v || strncasecmp(v, "auto", 4) == 0) ? 1 : 0;
+	}
+	return cached;
+}
+
+// Pinning (default) keeps a stable resident subset across steps.  A cyclic weight
+// sweep has zero reuse under LRU unless the pool holds the whole model, but a
+// pinned prefix hits *every* step, so a partial pool still removes exactly that
+// fraction of the per-step weight stream.  CCV_GEMM_INT8_CACHE_RESET=1 restores
+// the old generational wipe for A/B.
+static int _ccv_nnc_gemm_int8_cache_pin(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_INT8_CACHE_RESET");
+		cached = (v && atoi(v) != 0) ? 0 : 1;
 	}
 	return cached;
 }
@@ -306,40 +341,69 @@ static int _ccv_nnc_int8_cache_lookup(const uintptr_t data, const size_t count, 
 // Returns 1 with the device pointers when the entry fits in the pool.
 static int _ccv_nnc_int8_cache_reserve(const uintptr_t data, const size_t count, const int reserved, const size_t row_len, const int subtype, const int transpose_w, const size_t scale_rows, void** const out_i8, void** const out_scale)
 {
-	const int mb = _ccv_nnc_gemm_int8_cache_mb();
-	if (mb <= 0 || _ccv_nnc_int8_cache_state.failed)
+	const int auto_size = _ccv_nnc_gemm_int8_cache_auto();
+	const int mb = auto_size ? -1 : _ccv_nnc_gemm_int8_cache_mb();
+	if (mb == 0 || _ccv_nnc_int8_cache_state.failed)
 		return 0;
 	const size_t payload = (count + 15) & ~(size_t)15;
 	const size_t scale = ((scale_rows * sizeof(__half)) + 15) & ~(size_t)15;
 	const size_t need = payload + scale;
 	if (_ccv_nnc_int8_cache_state.buf == 0)
 	{
-		const size_t cap = (size_t)mb << 20;
+		size_t cap;
+		if (auto_size)
+		{
+			size_t free_mem = 0, total_mem = 0;
+			if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess)
+			{
+				cudaGetLastError();
+				_ccv_nnc_int8_cache_state.failed = 1;
+				return 0;
+			}
+			const size_t margin = (size_t)CCV_INT8_CACHE_AUTO_MARGIN_MB << 20;
+			cap = (free_mem > margin) ? ((free_mem - margin) & ~((size_t)63 << 20)) : 0;
+			const size_t hard_cap = (total_mem / 100) * CCV_INT8_CACHE_MAX_POOL_PCT;
+			if (cap > hard_cap)
+				cap = hard_cap & ~((size_t)63 << 20);
+			if (cap < ((size_t)256 << 20))
+			{
+				// Not enough headroom to be worth holding a partial model.  Leaving
+				// the pool off costs a decode per step but never an OOM.
+				_ccv_nnc_int8_cache_state.failed = 1;
+				if (getenv("CCV_GEMM_INT8_DIAG"))
+					fprintf(stderr, "[INT8-CACHE] auto: free=%zuMB < margin+256MB, cache off\n", free_mem >> 20);
+				return 0;
+			}
+		} else
+			cap = (size_t)mb << 20;
 		if (cudaMalloc(&_ccv_nnc_int8_cache_state.buf, cap) != cudaSuccess)
 		{
 			cudaGetLastError();
 			_ccv_nnc_int8_cache_state.failed = 1;
 			if (getenv("CCV_GEMM_INT8_DIAG"))
-				fprintf(stderr, "[INT8-CACHE] cudaMalloc(%d MB) failed, cache disabled\n", mb);
+				fprintf(stderr, "[INT8-CACHE] cudaMalloc(%zu MB) failed, cache disabled\n", cap >> 20);
 			return 0;
 		}
 		_ccv_nnc_int8_cache_state.cap = cap;
 		if (getenv("CCV_GEMM_INT8_DIAG"))
-			fprintf(stderr, "[INT8-CACHE] pool %d MB\n", mb);
+			fprintf(stderr, "[INT8-CACHE] pool %zu MB (%s)%s\n", cap >> 20, auto_size ? "auto" : "fixed",
+				_ccv_nnc_gemm_int8_cache_pin() ? ", pinned prefix" : ", generational reset");
 	}
 	if (need > _ccv_nnc_int8_cache_state.cap)
 		return 0;  // single tensor larger than the pool: stream it through scratch
-	if (_ccv_nnc_int8_cache_state.used + need > _ccv_nnc_int8_cache_state.cap)
+	if (_ccv_nnc_int8_cache_state.used + need > _ccv_nnc_int8_cache_state.cap ||
+		_ccv_nnc_int8_cache_state.n >= CCV_INT8_CACHE_MAX_ENTRIES)
 	{
-		// Generational reset: the weights are visited in a fixed order per step,
-		// so dropping the whole pool costs one cold pass instead of fragmenting.
-		_ccv_nnc_int8_cache_state.used = 0;
-		for (int i = 0; i < _ccv_nnc_int8_cache_state.n; i++)
-			_ccv_nnc_int8_cache_state.entries[i].valid = 0;
-		_ccv_nnc_int8_cache_state.n = 0;
-	}
-	if (_ccv_nnc_int8_cache_state.n >= CCV_INT8_CACHE_MAX_ENTRIES)
-	{
+		// Pinned prefix: stop admitting, keep what already fits.  Those entries are
+		// decoded once and then hit on every following step, so the per-step stream
+		// shrinks by exactly the resident fraction.  Wiping instead would restart
+		// the sweep from scratch and hit rate stays at zero for any partial pool.
+		if (_ccv_nnc_gemm_int8_cache_pin())
+		{
+			_ccv_nnc_int8_cache_state.streamed += need;
+			++_ccv_nnc_int8_cache_state.streamed_entries;
+			return 0;
+		}
 		_ccv_nnc_int8_cache_state.used = 0;
 		for (int i = 0; i < _ccv_nnc_int8_cache_state.n; i++)
 			_ccv_nnc_int8_cache_state.entries[i].valid = 0;
@@ -748,6 +812,14 @@ static void _ccv_nnc_gemm_i8_stats_report(const int every, const int force)
 		s_i8_stats.cublas_fallback, s_i8_stats.skipped_by_mask,
 		s_i8_stats.nn_flip, s_i8_stats.pad_m,
 		(int)CCV_CUTLASS_I8_STAGES);
+	// Residency of the decoded-weight pool decides how many weight bytes every
+	// step has to re-decode (pin=1 keeps a fixed resident prefix, str= are the
+	// entries that did not fit and stream through scratch on every step).
+	fprintf(stderr, "[I8-RESIDENT] pin=%d pool=%zuMB resident=%zuMB entries=%d/%d hits=%ld streamed=%ld entries_miss=%d\n",
+		_ccv_nnc_gemm_int8_cache_pin(), _ccv_nnc_int8_cache_state.cap >> 20, _ccv_nnc_int8_cache_state.used >> 20,
+		_ccv_nnc_int8_cache_state.n, (int)CCV_INT8_CACHE_MAX_ENTRIES,
+		_ccv_nnc_int8_cache_state.hits, _ccv_nnc_int8_cache_state.streamed >> 20,
+		_ccv_nnc_int8_cache_state.streamed_entries);
 	fflush(stderr);
 }
 

@@ -560,20 +560,114 @@ static __global__ void _ccv_nnc_gemm_i8_epilogue_v(const int* const __restrict__
 #define CCV_GEMM_HAS_CUTLASS 1
 #endif
 
+#ifndef CCV_CUTLASS_I8_STAGES
+#define CCV_CUTLASS_I8_STAGES 2
+#endif
+#if CCV_CUTLASS_I8_STAGES < 2 || CCV_CUTLASS_I8_STAGES > 4
+#error "CCV_CUTLASS_I8_STAGES must be 2, 3 or 4"
+#endif
+
 #ifdef CCV_GEMM_HAS_CUTLASS
-#define CCV_CUTLASS_I8_GEMM_T(BLAYOUT) \
+// Pipeline depth of the s8 tensor-op GEMM.
+//
+// The 128x128x64 CTA tile costs 16 KB of shared memory per stage on sm75
+// (A 128x64 int8 = 8 KB, B 64x128 int8 = 8 KB), so the CTA fits
+//   2 stages = 32 KB   (the historical default, half of the SM's 64 KB)
+//   3 stages = 48 KB   (fits the 48 KB non-opt-in shared-memory limit)
+//   4 stages = 64 KB   (needs the 64 KB opt-in carve-out on sm75)
+// A deeper K pipeline removes the "wait for the smem fill before the next MMA
+// group" bubble that the 2-stage ring forces on every 64-element K slice.
+//
+// Build-time only, defaults to the shipped value so an unmodified build is
+// byte-for-byte the same kernel:  make ... CCV_CUTLASS_I8_STAGES=3
+#define CCV_CUTLASS_I8_GEMM_T(BLAYOUT, STAGES) \
 	cutlass::gemm::device::Gemm<int8_t, cutlass::layout::RowMajor, int8_t, cutlass::layout::BLAYOUT, int32_t, cutlass::layout::RowMajor, int32_t, \
 		cutlass::arch::OpClassTensorOp, cutlass::arch::Sm75, \
 		cutlass::gemm::GemmShape<128, 128, 64>, \
 		cutlass::gemm::GemmShape<64, 64, 64>, \
 		cutlass::gemm::GemmShape<8, 8, 16>, \
 		cutlass::epilogue::thread::LinearCombination<int32_t, 1, int32_t, int32_t>, \
-		cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2>
+		cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, STAGES>
 // s8 tensor-op on SM75 only has the B-column-major (NT) layout instantiated; the
 // B-row-major (NN) tile iterator has no TensorOpMultiplicandCongruous<8,128>
 // specialization for this arch, so [K,N] weights keep using the cuBLAS path.
-typedef CCV_CUTLASS_I8_GEMM_T(ColumnMajor) _ccv_nnc_cutlass_i8_nt_t;
+typedef CCV_CUTLASS_I8_GEMM_T(ColumnMajor, CCV_CUTLASS_I8_STAGES) _ccv_nnc_cutlass_i8_nt_t;
 #endif
+
+// ---------------------------------------------------------------------------
+// INT8 GEMM dispatch accounting.
+//
+// The 8-step DiT loop has been observed alternating between ~0.18 s and ~1.2 s
+// per step at an identical token count, i.e. ~128 vs ~19 effective TFLOPS.  The
+// 128/19 = 6.8 ratio is exactly "CUTLASS s8 engaged" vs "cuBLAS Igemm engaged",
+// so the per-step cost is governed by *which* path each of the ~224 GEMMs lands
+// on, not by any single kernel.  These counters make that visible without a
+// profiler, because every rejection is classified instead of being silently
+// folded into one "not eligible" boolean.
+//
+//   CCV_GEMM_INT8_STATS=N   cumulative summary every N GEMM calls
+//                           (unset = off; 256 is a good value, one DiT step at
+//                           512x768 is ~224 calls)
+//
+// One line per print, so it reads as a per-step dispatch fingerprint:
+//   [I8-DISPATCH] calls=448 gate_off=0 gate_rej=0 cut_ok=436 cut_kmajor=12 ...
+// ---------------------------------------------------------------------------
+typedef struct {
+	long calls;			/* every GEMM that reached the INT8 gate */
+	long gate_off;			/* weight not an INT8/8I-ROWWISE_X source */
+	long gate_rej;			/* INT8 source but some gate condition failed */
+	long gate_rej_types;		/* not fp16 in / fp16 out */
+	long gate_rej_subtype;		/* palette subtype outside the whitelist */
+	long gate_rej_layout;		/* transpose_a / batching / accumulate / non-contiguous */
+	long gate_rej_align;		/* a_cols%4 or b_cols%4 */
+	long gate_rej_smallm;		/* b_rows < min_m */
+	long gate_rej_smalltile;	/* a_cols * w_cols < min_tile */
+	long cut_ok;			/* CUTLASS s8 tensor-op ran */
+	long cut_not_eligible;		/* never reached the CUTLASS gate (tiled / transpose_a / M<128 / forced cublas) */
+	long cut_kmajor;		/* declined: [K,N] weight layout */
+	long cut_align;			/* declined: M/N/K alignment */
+	long cut_canimpl;		/* declined: can_implement() */
+	long cut_ws;			/* declined: non-zero workspace */
+	long cut_init;			/* declined: initialize() */
+	long cut_run;			/* declined: run() */
+	long cublas_fallback;		/* cutlass declined, cuBLAS 32I took it */
+	long skipped_by_mask;		/* CCV_GEMM_INT8_SKIP bit 8 */
+} _ccv_nnc_gemm_i8_stats_t;
+
+static _ccv_nnc_gemm_i8_stats_t s_i8_stats;
+static int s_i8_stats_every = -1;
+
+static int _ccv_nnc_gemm_i8_stats_every(void)
+{
+	if (s_i8_stats_every < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_INT8_STATS");
+		s_i8_stats_every = v ? atoi(v) : 0;
+	}
+	return s_i8_stats_every;
+}
+
+// Called once per GEMM at the end of dispatch accounting.  Prints cumulatively
+// so a long-running server still shows totals on its last line.
+static void _ccv_nnc_gemm_i8_stats_report(const int every, const int force)
+{
+	if (!force && !every)
+		return;
+	if (!force && (s_i8_stats.calls % every) != 0)
+		return;
+	fprintf(stderr, "[I8-DISPATCH] calls=%ld gate_off=%ld gate_rej=%ld (types=%ld subtype=%ld layout=%ld align=%ld smallm=%ld smalltile=%ld) "
+		"cut_ok=%ld cut_not_eligible=%ld cut_declined=%ld (kmajor=%ld align=%ld canimpl=%ld ws=%ld init=%ld run=%ld) cublas=%ld skip_mask=%ld stages=%d\n",
+		s_i8_stats.calls, s_i8_stats.gate_off, s_i8_stats.gate_rej,
+		s_i8_stats.gate_rej_types, s_i8_stats.gate_rej_subtype, s_i8_stats.gate_rej_layout,
+		s_i8_stats.gate_rej_align, s_i8_stats.gate_rej_smallm, s_i8_stats.gate_rej_smalltile,
+		s_i8_stats.cut_ok, s_i8_stats.cut_not_eligible,
+		s_i8_stats.cut_kmajor + s_i8_stats.cut_align + s_i8_stats.cut_canimpl + s_i8_stats.cut_ws + s_i8_stats.cut_init + s_i8_stats.cut_run,
+		s_i8_stats.cut_kmajor, s_i8_stats.cut_align, s_i8_stats.cut_canimpl,
+		s_i8_stats.cut_ws, s_i8_stats.cut_init, s_i8_stats.cut_run,
+		s_i8_stats.cublas_fallback, s_i8_stats.skipped_by_mask,
+		(int)CCV_CUTLASS_I8_STAGES);
+	fflush(stderr);
+}
 
 static int _ccv_nnc_gemm_int8_impl(void)
 {
@@ -598,28 +692,42 @@ static int _ccv_nnc_gemm_i8_cutlass(const int8_t* const a, const int8_t* const w
 	// s8 tensor-op alignment: K along the contraction must be a multiple of 16,
 	// and every operand's trailing dimension has to be 16-byte aligned.
 	if ((M % 8) != 0 || (N % 8) != 0 || (K % 16) != 0)
+	{
+		++s_i8_stats.cut_align;
 		return 0;
+	}
 	if (w_k_major ? ((N % 16) != 0) : ((K % 16) != 0))
+	{
+		++s_i8_stats.cut_align;
 		return 0;
+	}
 	static int s_reported = 0;
 	int ok = 0;
 	if (w_k_major)
+	{
+		// [K,N] weights: this instantiation only carries the B-column-major (NT)
+		// tile iterator.  Every hit here is a GEMM demoted from 128 TOPS to the
+		// ~45 TOPS cuBLAS Igemm/DP4A path, so count them separately.
+		++s_i8_stats.cut_kmajor;
 		return 0;
+	}
 	{
 		static _ccv_nnc_cutlass_i8_nt_t s_gemm;
 		_ccv_nnc_cutlass_i8_nt_t::Arguments args({M, N, K}, {a, K}, {w, K}, {c, N}, {c, N}, {1, 0});
 		const cutlass::Status st = s_gemm.can_implement(args);
 		if (st != cutlass::Status::kSuccess)
 		{
+			++s_i8_stats.cut_canimpl;
 			if (!s_reported)
 			{
 				s_reported = 1;
-				fprintf(stderr, "[CUTLASS-I8] can_implement failed (%d %s) M=%d N=%d K=%d ldb=K\n", (int)st, cutlassGetStatusString(st), M, N, K);
+				fprintf(stderr, "[CUTLASS-I8] can_implement failed (%d %s) M=%d N=%d K=%d ldb=K stages=%d\n", (int)st, cutlassGetStatusString(st), M, N, K, (int)CCV_CUTLASS_I8_STAGES);
 			}
 			return 0;
 		}
 		if (s_gemm.get_workspace_size(args) != 0)
 		{
+			++s_i8_stats.cut_ws;
 			if (!s_reported)
 			{
 				s_reported = 1;
@@ -628,16 +736,24 @@ static int _ccv_nnc_gemm_i8_cutlass(const int8_t* const a, const int8_t* const w
 			return 0;
 		}
 		if (s_gemm.initialize(args, nullptr, stream) != cutlass::Status::kSuccess)
+		{
+			++s_i8_stats.cut_init;
 			return 0;
+		}
 		ok = (s_gemm.run(stream) == cutlass::Status::kSuccess);
+		if (!ok)
+			++s_i8_stats.cut_run;
 		static long s_cut_ok = 0;
 		if (ok && !s_reported)
 		{
 			s_reported = 1;
-			fprintf(stderr, "[CUTLASS-I8] engaged (M=%d N=%d K=%d)\n", M, N, K);
+			fprintf(stderr, "[CUTLASS-I8] engaged (M=%d N=%d K=%d stages=%d smem_per_stage=16KB)\n", M, N, K, (int)CCV_CUTLASS_I8_STAGES);
 		}
 		if (ok)
+		{
 			++s_cut_ok;
+			++s_i8_stats.cut_ok;
+		}
 	}
 	return ok;
 #else
@@ -855,6 +971,40 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		// elements) to be multiples of 4: lda_inc = K or N, ldb_inc = K, ldc = N.
 		(a_cols % 4 == 0) && (b_cols % 4 == 0) &&
 		b_rows >= _ccv_nnc_gemm_int8_min_m() && (uint64_t)a_cols * w_cols >= (uint64_t)_ccv_nnc_gemm_int8_min_tile();
+	if (!use_int8_gemm)
+	{
+		// Classify the rejection instead of collapsing it into one boolean: the
+		// per-step cost of the DiT swings 6.8x between dispatch tiers, so knowing
+		// *which* condition rejects is the whole point.
+		++s_i8_stats.calls;
+		if (!_ccv_nnc_gemm_int8_enabled())
+			++s_i8_stats.gate_off;
+		else if (w_subtype == 0)
+			++s_i8_stats.gate_off;
+		else
+		{
+			++s_i8_stats.gate_rej;
+			if (!(a_datatype == CCV_16F && w_datatype == CCV_16F && b->info.datatype == CCV_16F))
+				++s_i8_stats.gate_rej_types;
+			else if (!(w_subtype == 0x600 || w_subtype == 0x800 || w_subtype == CCV_NNC_QX_8I_ROWWISE_X || w_subtype == CCV_NNC_QX_8I_ROWWISE))
+				++s_i8_stats.gate_rej_subtype;
+			else if (!(!transpose_a && !is_downcast && !(cmd.info.blas.flags & CCV_NNC_ACCUMULATE_OUTPUT) &&
+				a_batch_size == 1 && w_batch_size == 1 && b_batch_size == 1 &&
+				ccv_nnc_tensor_nd(a->info.dim) <= 2 && ccv_nnc_tensor_nd(w->info.dim) == 2 && ccv_nnc_tensor_nd(b->info.dim) <= 2 &&
+				CCV_IS_TENSOR_CONTIGUOUS(a) && CCV_IS_TENSOR_CONTIGUOUS(w) && CCV_IS_TENSOR_CONTIGUOUS(b) &&
+				(!bias || (bias->info.datatype == CCV_16F && CCV_IS_TENSOR_CONTIGUOUS(bias) && ccv_nnc_tensor_nd(bias->info.dim) == 1)) &&
+				(!w_h256 || (a_cols % 256) == 0)))
+				++s_i8_stats.gate_rej_layout;
+			else if (!((a_cols % 4 == 0) && (b_cols % 4 == 0)))
+				++s_i8_stats.gate_rej_align;
+			else if (!(b_rows >= _ccv_nnc_gemm_int8_min_m()))
+				++s_i8_stats.gate_rej_smallm;
+			else
+				++s_i8_stats.gate_rej_smalltile;
+		}
+	}
+	else
+		++s_i8_stats.calls;
 	if (!use_int8_gemm && w_subtype != 0)
 	{
 		const char* const qx_skip_diag = getenv("CCV_GEMM_INT8_DIAG");
@@ -1047,9 +1197,19 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 					// Only for the untiled, non-transposed-activation case; M < 128 stays
 					// on cuBLAS because a 128-row CTA would be mostly idle there.
 					const int cutlass_ok = (c_tile_n == b_cols) && !transpose_a && (b_rows >= 128) && (_ccv_nnc_gemm_int8_impl() != 0);
-					if (!_ccv_nnc_gemm_i8_cutlass(a_i8, w_i8 + a_off, c_i32, b_rows, tn, a_cols, transpose_w == 0, cutlass_ok, stream))
+					if (cutlass_ok && _ccv_nnc_gemm_i8_cutlass(a_i8, w_i8 + a_off, c_i32, b_rows, tn, a_cols, transpose_w == 0, cutlass_ok, stream))
+					{
+						// CUTLASS s8 tensor-op took it.
+					} else
+					{
+						++s_i8_stats.cublas_fallback;
+						if (!cutlass_ok)
+							++s_i8_stats.cut_not_eligible;
 						CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, tn, b_rows, a_cols, &one_i32, (const int8_t*)w_i8 + a_off, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, b_rows_inc, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-				}
+					}
+					_ccv_nnc_gemm_i8_stats_report(_ccv_nnc_gemm_i8_stats_every(), 0);
+				} else
+					++s_i8_stats.skipped_by_mask;
 				const __half* const w_tile = w_scale + n0;
 				const __half* const bias_tile = bias_f16 ? bias_f16 + n0 : 0;
 				__half* const out_tile = (__half*)b->data.f16 + n0;

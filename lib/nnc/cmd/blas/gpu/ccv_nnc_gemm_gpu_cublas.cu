@@ -1042,6 +1042,12 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 					c_tile_n = b_cols;
 			}
 		}
+		// Output-feature tiling exists only to bound the INT32 accumulator, but the
+		// CUTLASS s8 entry requires the untiled N (its epilogue writes a full row),
+		// so turning CCV_GEMM_INT8_C_TILE_MB on silently demotes every GEMM on this
+		// path from 128 TOPS to the 45 TOPS DP4A fallback.  Say so once.
+		if (c_tile_n != b_cols && getenv("CCV_GEMM_INT8_DIAG"))
+			fprintf(stderr, "[INT8-GEMM] c_tile=%d/%d output tiling disables CUTLASS s8 (DP4A ~45 TOPS instead of ~128)\n", c_tile_n, b_cols);
 		const size_t c_count = (size_t)b_rows * (size_t)c_tile_n;
 		// scratch layout: [cublas | a_i8(MK) | w_i8(KN) | c_i32(4MN) | a_scale(2M) | w_scale(2N) | row_max(4M)]
 		// each section is padded to a 4-byte boundary so the int32 buffers stay aligned.

@@ -6,6 +6,7 @@
 #include "3rdparty/sqlite3/sqlite3.h"
 #include <limits.h>
 #include <stdint.h>
+#include <time.h>
 #ifdef HAVE_CUDA
 #include "gpu/ccv_nnc_compat.h"
 #elif HAVE_MPS
@@ -25,6 +26,49 @@
 #define CCV_NNC_TENSOR_IO_SPLIT_FORMAT (((sqlite_int64)1) << 32)
 #define CCV_NNC_TENSOR_IO_FORMAT_MASK 0xffffffffll
 #define CCV_NNC_TENSOR_IO_SPLIT_HEADROOM 1024
+
+#ifdef HAVE_CUDA
+// Tensor load attribution.  On a checkpoint that does not fit, most of the request
+// is spent inside this file, and the stages have very different ceilings: the host
+// decoder is scalar CPU work (measured 135-215 MB/s on the edit 2509 q6p), a
+// pageable H2D is ~5 GB/s, and the link itself is 8.8 GB/s.  Cumulative per-stage
+// bytes and rates make the bucket unambiguous instead of inferred.
+static struct {
+	unsigned long long tensors, payload_bytes, decoded_bytes, qx_kept;
+	double decode_us, copy_us;
+} s_load_prof;
+
+static double _ccv_nnc_load_now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000000.0 + (double)ts.tv_nsec * 0.001;
+}
+
+static void _ccv_nnc_load_prof_report(const char* const name, const int qx)
+{
+	static int s_n = -1;
+	if (qx)
+		++s_load_prof.qx_kept;
+	if (s_n < 0)
+	{
+		const char* const p = getenv("CCV_LOAD_PROF");
+		s_n = p ? atoi(p) : 0;
+		if (s_n == 1)
+			s_n = 64; // bare CCV_LOAD_PROF=1 means "every 64 tensors"
+	}
+	if (s_n <= 0 || (s_load_prof.tensors % (unsigned long long)s_n) != 0)
+		return;
+	const double dec_s = s_load_prof.decode_us * 1e-6;
+	const double cpy_s = s_load_prof.copy_us * 1e-6;
+	fprintf(stderr, "[LOAD-PROF] tensors=%llu payload=%.1fMB decoded=%.1fMB qx=%llu decode=%.2fs(%.0fMB/s) h2d=%.2fs(%.0fMB/s) last=%s\n",
+		s_load_prof.tensors, (double)s_load_prof.payload_bytes / 1048576.0,
+		(double)s_load_prof.decoded_bytes / 1048576.0, s_load_prof.qx_kept,
+		dec_s, dec_s > 0 ? (double)s_load_prof.payload_bytes / 1048576.0 / dec_s : 0.0,
+		cpy_s, cpy_s > 0 ? (double)s_load_prof.decoded_bytes / 1048576.0 / cpy_s : 0.0,
+		name);
+}
+#endif
 
 static int _ccv_nnc_tensor_io_blob_chunk_size(sqlite3* const conn)
 {
@@ -376,6 +420,12 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 	ccv_nnc_tensor_t* tensor = *tensor_out;
 	ccv_nnc_tensor_param_t tensor_params;
 	int datatype = 0;
+	// The container stores `reserved` in the high 32 bits of the datatype column
+	// (see ccv_nnc_tensor_write).  For a palette that is the block size / codec
+	// format and is the ONLY thing that makes the payload describable, so it must
+	// survive even when the caller supplies its own params -- which is exactly the
+	// case that used to drop it on the floor.
+	int file_reserved = 0;
 	unsigned int identifier = 0;
 	const sqlite_int64 format_mix = sqlite3_column_int64(tensor_select_stmt, 2);
 	const int has_splits = !!(format_mix & CCV_NNC_TENSOR_IO_SPLIT_FORMAT);
@@ -385,6 +435,7 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 		{
 			identifier = (sqlite3_column_int64(tensor_select_stmt, 1) >> 32) & 0xffffffff;
 			datatype = sqlite3_column_int64(tensor_select_stmt, 3) & 0xffffffff;
+			file_reserved = (int)((sqlite3_column_int64(tensor_select_stmt, 3) >> 32) & 0xffffffff);
 			tensor_params = *tensor_params_optional;
 			assert(!(flags & CCV_NNC_TENSOR_READ_METADATA_ONLY));
 		} else {
@@ -395,6 +446,7 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 			const sqlite_int64 datatype_mix = sqlite3_column_int64(tensor_select_stmt, 3);
 			datatype = tensor_params.datatype = (datatype_mix & 0xffffffff);
 			tensor_params.reserved = (datatype_mix >> 32) & 0xffffffff;
+			file_reserved = (int)tensor_params.reserved;
 			const void* const dim = sqlite3_column_blob(tensor_select_stmt, 4);
 			memcpy(tensor_params.dim, dim, ccv_min(sizeof(tensor_params.dim), sqlite3_column_bytes(tensor_select_stmt, 4)));
 		}
@@ -448,14 +500,68 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 				(options && options->decode) ? 1 : 0, (long)data_bytes);
 	}
 	const int nd = ccv_nnc_tensor_nd(dim);
+	// CCV_QX_KEEP=1: keep a q6p/q8p palette payload as QX all the way into VRAM.
+	//
+	// Why: for a model that does not fit, every weight is materialized per request
+	// through options->decode, i.e. a host-side unpack of the whole checkpoint
+	// (measured 135-215 MB/s on the edit 2509 q6p, 78-118 s per request) followed by
+	// a pageable H2D.  The packed payload is 16.8 GB and the link does 8.8 GB/s, so
+	// uploading it untouched is ~2 s -- a 40x difference.  Everything downstream
+	// (INT8 GEMM, SDPA) already accepts a QX weight; only the element-wise nodes
+	// would need FP16, and DiT weights have no such consumer.
+	//
+	// This has to be an explicit request rewrite because the palette tensor cannot
+	// be described without `reserved` (the block size), which the FP16 request does
+	// not carry.  For 0x600/0x800 the block count is recoverable exactly from the
+	// payload size: palette_bytes = 2^qbits * sizeof(entry) * num_blocks.
+	int qx_keep = 0;
+	if (getenv("CCV_QX_KEEP") && atoi(getenv("CCV_QX_KEEP")) != 0 &&
+		datatype != tensor_params.datatype &&
+		CCV_GET_DATA_TYPE(datatype) == CCV_QX &&
+		CCV_GET_DATA_TYPE(tensor_params.datatype) != CCV_QX)
+	{
+		const int subtype = datatype & 0xf00;
+		const int qbits = subtype >> 8;
+		const int qx_palette = (subtype == 0x600 || subtype == 0x800 ||
+			subtype == CCV_NNC_QX_8I_ROWWISE || subtype == CCV_NNC_QX_8I_ROWWISE_X);
+		// Prefer the container's own `reserved`.  Only when the container predates
+		// that field (0x600/0x800 palettes written without it) fall back to solving
+		// the block count from the payload: palette_bytes = 2^qbits * sizeof(entry) * blocks.
+		int qx_reserved = file_reserved;
+		if (qx_reserved == 0 && (subtype == 0x600 || subtype == 0x800) && qbits >= 4 && qbits <= 8)
+		{
+			const ssize_t count = (ssize_t)ccv_nnc_tensor_count(tensor_params);
+			const ssize_t index_bytes = (count * qbits + 7) / 8;
+			const size_t entry = ((size_t)1 << qbits) * CCV_GET_DATA_TYPE_SIZE((datatype & 0xff) << 12);
+			const ssize_t palette_bytes = (ssize_t)data_bytes - index_bytes;
+			if (count > 0 && entry > 0 && palette_bytes > 0 && (size_t)palette_bytes % entry == 0)
+				qx_reserved = (int)(palette_bytes / (ssize_t)entry);
+		}
+		if (qx_palette && qx_reserved > 0 && ccv_nnc_tensor_nd(tensor_params.dim) == 2)
+		{
+			tensor_params.datatype = datatype;
+			tensor_params.reserved = qx_reserved;
+			qx_keep = 1;
+			if (atoi(getenv("CCV_QX_KEEP")) > 1)
+				fprintf(stderr, "[QX-KEEP] %s dt=0x%x reserved=0x%x count=%zu payload=%ld\n",
+					name, datatype, qx_reserved, (size_t)ccv_nnc_tensor_count(tensor_params), (long)data_bytes);
+		}
+	}
 	if (datatype != tensor_params.datatype && CCV_GET_DATA_TYPE(tensor_params.datatype) != CCV_QX)
 	{
-		// Only ever works for 16F to 32F or 32F to 16F transparently.
-		assert((datatype == CCV_16F && tensor_params.datatype == CCV_32F) || (datatype == CCV_32F && tensor_params.datatype == CCV_16F));
+		// Transparently only 16F <-> 32F.  A QX payload is legitimately different:
+		// options->decode owns its sizing, so it must not hit this assert.
+		assert(CCV_GET_DATA_TYPE(datatype) == CCV_QX ||
+			((datatype == CCV_16F && tensor_params.datatype == CCV_32F) || (datatype == CCV_32F && tensor_params.datatype == CCV_16F)));
 		const size_t tensor_count = ccv_nnc_tensor_count(tensor_params);
 		ccv_nnc_tensor_param_t params = tensor_params;
 		params.datatype = datatype;
-		const size_t source_data_size = ccv_nnc_tensor_data_size(params);
+		// A QX payload cannot be sized from the requested params alone: `reserved`
+		// (block size) belongs to the container, and without it
+		// ccv_nnc_tensor_data_size() returns a value far below the real payload --
+		// the decode callback would then write straight past the staging buffer.
+		// The container already told us the exact byte count, so use it as the floor.
+		const size_t source_data_size = ccv_max(ccv_nnc_tensor_data_size(params), data_bytes);
 #ifdef HAVE_CUDA
 		if (CCV_TENSOR_GET_MEMORY(tensor_params.type) == CCV_TENSOR_GPU_MEMORY)
 		{
@@ -463,6 +569,7 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 			unsigned char* workspace;
 			unsigned char* copying;
 			size_t decoded_size = data_size;
+			const double _t_load0 = _ccv_nnc_load_now_us();
 			if (!options || !options->decode)
 			{
 				copying = workspace = ccmalloc(data_size);
@@ -511,7 +618,15 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 				} else
 					{ assert(0); }
 			}
+			const double _t_load1 = _ccv_nnc_load_now_us();
 			cumemcpy(tensor_out[0]->data.u8, tensor_out[0]->info.type, copying, CCV_TENSOR_CPU_MEMORY, decoded_size);
+			const double _t_load2 = _ccv_nnc_load_now_us();
+			++s_load_prof.tensors;
+			s_load_prof.payload_bytes += (unsigned long long)data_bytes;
+			s_load_prof.decoded_bytes += (unsigned long long)decoded_size;
+			s_load_prof.decode_us += _t_load1 - _t_load0;
+			s_load_prof.copy_us += _t_load2 - _t_load1;
+			_ccv_nnc_load_prof_report(name, tensor_out[0] && CCV_GET_DATA_TYPE(tensor_out[0]->info.datatype) == CCV_QX);
 			ccfree(workspace);
 		} else {
 			if (!options || !options->decode)
@@ -728,12 +843,21 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 			{ assert(options && options->decode); }
 		size_t data_size = ccv_nnc_tensor_data_size(tensor_params);
 #ifdef HAVE_CUDA
-		if (!options || !options->decode)
+		// qx_keep forces the raw payload upload: the host decoder must not run at
+		// all, otherwise the request pays the very unpack it is trying to avoid.
+		if (!options || !options->decode || qx_keep)
 		{
+			const double _t_load0 = _ccv_nnc_load_now_us();
 			if (CCV_TENSOR_GET_MEMORY(tensor_params.type) == CCV_TENSOR_GPU_MEMORY)
 				cumemcpy(tensor->data.u8, tensor->info.type, data, CCV_TENSOR_CPU_MEMORY, ccv_min(data_size, data_bytes));
 			else
 				memcpy(tensor->data.u8, data, ccv_min(data_size, data_bytes));
+			const double _t_load1 = _ccv_nnc_load_now_us();
+			++s_load_prof.tensors;
+			s_load_prof.payload_bytes += (unsigned long long)data_bytes;
+			s_load_prof.decoded_bytes += (unsigned long long)data_bytes;
+			s_load_prof.copy_us += _t_load1 - _t_load0;
+			_ccv_nnc_load_prof_report(name, qx_keep);
 		} else {
 			if (CCV_TENSOR_GET_MEMORY(tensor_params.type) == CCV_TENSOR_GPU_MEMORY)
 			{

@@ -2306,6 +2306,26 @@ int ccv_nnc_compat_decode_qx_int8_colwise(const void* input, const ccv_nnc_tenso
 		return -1;  // only q6p/q8p palettes supported for the INT8 path
 	const size_t count = ccv_nnc_tensor_count(params);
 	const int number_in_blocks = params.reserved;
+	// Which requant path the palette actually takes decides 20x of the decode cost:
+	// palette-max reads the palette (O(qbits) per block, one atomic per block),
+	// while col-max is one atomicMax per element -- measured 1.52/1.66 ms vs
+	// 0.09/0.08 ms per 16.7M weights.  Only scale_along_rows (transpose_w != 0)
+	// gets the fast one, which is the same flag that lets CUTLASS keep the GEMM.
+	{
+		const char* const qdp = getenv("CCV_QX_DEC_PROF");
+		if (qdp && atoi(qdp) != 0)
+		{
+			static int s_seen_fast = 0, s_seen_slow = 0;
+			int* const seen = scale_along_rows ? &s_seen_fast : &s_seen_slow;
+			if (*seen < 8)
+			{
+				++*seen;
+				fprintf(stderr, "[QX-DEC] path=%s subtype=0x%03x qbits=%d blocks=%d count=%zu row_len=%zu\n",
+					scale_along_rows ? "palette-max(1 atomic/block)" : "col-max(1 atomic/element)",
+					subtype, qbits, number_in_blocks, count, row_len);
+			}
+		}
+	}
 	// q6 packs 4 six-bit indices into 3 bytes, so a non-multiple-of-4 block size
 	// cannot be decoded; q8 needs a valid block size.  Bail out (caller falls
 	// back to the FP16 decode path) rather than producing wrong results.

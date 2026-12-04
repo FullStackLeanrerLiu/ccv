@@ -36,6 +36,7 @@ void cusetprofiler(int state);
 void cusetdevicemap(const int* const device_map, const int size);
 void cufileread(const int fd, const off_t file_offset, void* const buf, const size_t size);
 void* cumallocmanaged(int device, size_t size);
+void cumemadvisecpuowned(int device, void* ptr, size_t size);
 void cumemadvisereadmostly(int device, void* ptr, size_t size);
 
 // Stream context

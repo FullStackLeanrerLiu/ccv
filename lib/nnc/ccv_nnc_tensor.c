@@ -181,6 +181,12 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_new_from_file(const ccv_nnc_tensor_param_t para
 				tensor->data.u8 = (uint8_t*)ptr;
 				int fd = open(filename, O_RDONLY, 0);
 				cufileread(fd, offset, tensor->data.u8, size);
+				// weights are in VRAM now; drop the page-cache copy so repeated
+				// container starts stop accumulating 10s of GB of dead cache.
+				#ifdef __linux__
+				if (getenv("CCV_FADVISE_DONTNEED"))
+					posix_fadvise(fd, offset, size, POSIX_FADV_DONTNEED);
+				#endif
 				close(fd);
 				cumemadvisereadmostly(CCV_TENSOR_GET_DEVICE_ID(params.type), tensor->data.u8, size);
 				tensor->type |= CCV_MAPPED_MEM; // This denotes the tensor is mapped to CPU, and would prefer a explicit prefetch call.
@@ -188,6 +194,12 @@ ccv_nnc_tensor_t* ccv_nnc_tensor_new_from_file(const ccv_nnc_tensor_param_t para
 				tensor->data.u8 = (uint8_t*)cumalloc(CCV_TENSOR_GET_DEVICE_ID(params.type), size);
 				int fd = open(filename, O_RDONLY, 0);
 				cufileread(fd, offset, tensor->data.u8, size);
+				// weights are in VRAM now; drop the page-cache copy so repeated
+				// container starts stop accumulating 10s of GB of dead cache.
+				#ifdef __linux__
+				if (getenv("CCV_FADVISE_DONTNEED"))
+					posix_fadvise(fd, offset, size, POSIX_FADV_DONTNEED);
+				#endif
 				close(fd);
 			}
 		} else

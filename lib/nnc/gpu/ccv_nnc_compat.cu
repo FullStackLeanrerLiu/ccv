@@ -4,6 +4,11 @@
 #include <cufile.h> // For GPUDirect Storage
 extern "C" {
 #include <sys/mman.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+#endif
 #include <nnc/ccv_nnc_easy.h>
 #include <nnc/_ccv_nnc_stream.h>
 #include "3rdparty/khash/khash.h"
@@ -287,6 +292,21 @@ void cumemadvisereadmostly(int device, void* ptr, size_t size)
 #endif
 }
 
+void cumemadvisecpuowned(int device, void* ptr, size_t size)
+{
+	device = cudevicemap(device);
+	CUDA_ENFORCE(cudaSetDevice(device));
+#if CUDA_VERSION >= 13000
+	cudaMemLocation host_location = { .type = cudaMemLocationTypeHost, .id = 0 };
+	cudaMemLocation device_location = { .type = cudaMemLocationTypeDevice, .id = device };
+	cudaMemAdvise(ptr, size, cudaMemAdviseSetPreferredLocation, host_location);
+	cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, device_location);
+#else
+	cudaMemAdvise(ptr, size, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId);
+	cudaMemAdvise(ptr, size, cudaMemAdviseSetAccessedBy, device);
+#endif
+}
+
 void cufree(int device, void* ptr)
 {
 	CUDA_ENFORCE(cudaSetDevice(cudevicemap(device)));
@@ -346,12 +366,167 @@ void cuunregister(void* ptr)
 	CUDA_ENFORCE(cudaHostUnregister(ptr));
 }
 
+// ---------------------------------------------------------------------------
+// Block-level double buffered weight upload on a dedicated copy stream.
+//
+// Uploading a checkpoint tensor on a box without GPUDirect Storage used to be
+// one blocking hop: mmap the whole tensor, cudaMemcpy(H2D), munmap. Reads and
+// copies never overlapped and every tensor needed its own full-size mapping.
+// For a model that does not fit in VRAM (17GB DiT on 10GB) the weights get
+// re-streamed on nearly every step, so that serial read+copy is a large part of
+// the step time.
+//
+// This path instead streams the tensor in fixed blocks through two pinned
+// staging buffers on their own non-blocking copy stream: while the GPU copies
+// block i out of stage A, the CPU is already reading block i+1 into stage B.
+// A block therefore costs max(read, copy) instead of read + copy, and no
+// per-tensor mmap/munmap pair is needed.
+//
+// Knobs: CCV_UPLOAD_CHUNK_MB (default 128), CCV_UPLOAD_LOG to print throughput.
+// Set CCV_UPLOAD_BLOCKS=0 to force the old mmap path.
+// ---------------------------------------------------------------------------
+#define CCV_UPLOAD_STAGES 2
+
+typedef struct {
+	int device;
+	size_t chunk;
+	int usable;
+	cudaStream_t stream;
+	void* stage[CCV_UPLOAD_STAGES];
+	cudaEvent_t copied[CCV_UPLOAD_STAGES];
+} ccv_upload_pipe_t;
+
+static ccv_upload_pipe_t* g_upload_pipe = 0;
+
+static size_t ccv_upload_chunk_bytes(void)
+{
+	static size_t cached = 0;
+	if (cached)
+		return cached;
+	int mb = 128;
+	const char* env = getenv("CCV_UPLOAD_CHUNK_MB");
+	if (env && atoi(env) > 0)
+		mb = atoi(env);
+	if (mb < 4)
+		mb = 4;
+	cached = (size_t)mb * 1024 * 1024;
+	return cached;
+}
+
+static void ccv_upload_pipe_release(ccv_upload_pipe_t* pipe)
+{
+	if (!pipe)
+		return;
+	for (int i = 0; i < CCV_UPLOAD_STAGES; i++)
+	{
+		if (pipe->stage[i])
+			cudaFreeHost(pipe->stage[i]);
+		if (pipe->usable)
+			cudaEventDestroy(pipe->copied[i]);
+	}
+	if (pipe->usable)
+		cudaStreamDestroy(pipe->stream);
+	free(pipe);
+}
+
+static ccv_upload_pipe_t* ccv_upload_pipe_get(const int device, const size_t chunk)
+{
+	if (g_upload_pipe && g_upload_pipe->device != device)
+	{
+		ccv_upload_pipe_release(g_upload_pipe);
+		g_upload_pipe = 0;
+	}
+	if (!g_upload_pipe)
+	{
+		ccv_upload_pipe_t* pipe = (ccv_upload_pipe_t*)calloc(1, sizeof(ccv_upload_pipe_t));
+		pipe->device = device;
+		pipe->chunk = chunk;
+		const cudaError_t stream_err = cudaStreamCreateWithFlags(&pipe->stream, cudaStreamNonBlocking);
+		if (stream_err != cudaSuccess)
+		{
+			free(pipe);
+			return 0;
+		}
+		pipe->usable = 1;
+		for (int i = 0; i < CCV_UPLOAD_STAGES; i++)
+		{
+			const cudaError_t alloc_err = cudaHostAlloc(&pipe->stage[i], chunk, cudaHostAllocPortable);
+			const cudaError_t ev_err = (alloc_err == cudaSuccess) ? cudaEventCreateWithFlags(&pipe->copied[i], cudaEventDisableTiming) : alloc_err;
+			if (alloc_err != cudaSuccess || ev_err != cudaSuccess)
+			{
+				if (alloc_err != cudaSuccess && pipe->stage[i])
+					cudaFreeHost(pipe->stage[i]);
+				pipe->stage[i] = 0;
+				fprintf(stderr, "ccv: block upload unavailable (pinned alloc failed), falling back to mmap\n");
+				cudaGetLastError();
+				ccv_upload_pipe_release(pipe);
+				return 0;
+			}
+		}
+		g_upload_pipe = pipe;
+	}
+	return g_upload_pipe;
+}
+
+// Uploads [file_offset, file_offset + size) into device memory at buf.
+// Returns 1 on success, 0 when the caller should fall back to the mmap path.
+static int cufileupload_blocks(const int fd, const off_t file_offset, void* const buf, const size_t size)
+{
+	if (getenv("CCV_UPLOAD_BLOCKS") && atoi(getenv("CCV_UPLOAD_BLOCKS")) == 0)
+		return 0;
+	int device = 0;
+	if (cudaGetDevice(&device) != cudaSuccess)
+		return 0;
+	const size_t chunk = ccv_upload_chunk_bytes();
+	ccv_upload_pipe_t* pipe = ccv_upload_pipe_get(device, chunk);
+	if (!pipe)
+		return 0;
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	size_t done = 0;
+	int stage = 0;
+	int inflight[CCV_UPLOAD_STAGES] = { 0, 0 };
+	while (done < size)
+	{
+		const size_t left = size - done;
+		const size_t len = (left < chunk) ? left : chunk;
+		if (inflight[stage])
+		{
+			// Stage is only reusable once the GPU is done copying out of it.
+			if (cudaEventSynchronize(pipe->copied[stage]) != cudaSuccess)
+				return 0;
+			inflight[stage] = 0;
+		}
+		const ssize_t got = pread(fd, pipe->stage[stage], len, file_offset + (off_t)done);
+		if (got != (ssize_t)len)
+			return 0; // short read: let the mmap path retry the whole tensor
+		if (cudaMemcpyAsync((uint8_t*)buf + done, pipe->stage[stage], len, cudaMemcpyHostToDevice, pipe->stream) != cudaSuccess)
+			return 0;
+		if (cudaEventRecord(pipe->copied[stage], pipe->stream) != cudaSuccess)
+			return 0;
+		inflight[stage] = 1;
+		// Next iteration reads the other stage while this copy is still running.
+		done += len;
+		stage = (stage + 1) % CCV_UPLOAD_STAGES;
+	}
+	if (cudaStreamSynchronize(pipe->stream) != cudaSuccess)
+		return 0;
+	if (getenv("CCV_UPLOAD_LOG"))
+	{
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		const double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1000000.0;
+		fprintf(stderr, "ccv: upload %.1f MB in %.1f ms (%.2f GB/s, chunk %zu MB)\n",
+			(double)size / 1048576.0, ms, ms > 0 ? ((double)size / 1073741824.0) / (ms / 1000.0) : 0.0, chunk / 1048576);
+	}
+	return 1;
+}
+
 void cufileread(const int fd, const off_t file_offset, void* const buf, const size_t size)
 {
 	// GPUDirect Storage (GDS) is only usable when the nvidia-fs kernel module and
-	// cuFile driver are available. On machines without them (no /dev/gds*, no
+	// the cuFile driver are available. On machines without them (no /dev/gds*, no
 	// nvidia-fs module), cuFileHandleRegister always fails with an internal error.
-	// Detect this once and fall back to mmap+memcpy cleanly instead of logging a
+	// Detect this once and fall back to the block upload instead of logging a
 	// spurious error on every checkpoint load.
 	static int gds_usable = -1; // -1 = probe, 0 = unavailable, 1 = usable
 	if (gds_usable == -1)
@@ -359,12 +534,14 @@ void cufileread(const int fd, const off_t file_offset, void* const buf, const si
 		CUfileError_t init = cuFileDriverOpen();
 		gds_usable = (init.err == CU_FILE_SUCCESS) ? 1 : 0;
 	}
+	if (gds_usable != 1 && cufileupload_blocks(fd, file_offset, buf, size))
+		return;
 	if (gds_usable != 1)
 	{
 		void* bufptr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, file_offset);
 		if (bufptr != MAP_FAILED)
 		{
-			madvise(bufptr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
+			madvise(bufptr, size, MADV_WILLNEED);
 			cumemcpy(buf, CCV_TENSOR_GPU_MEMORY, bufptr, CCV_TENSOR_CPU_MEMORY, size);
 			munmap(bufptr, size);
 		}
@@ -382,11 +559,18 @@ void cufileread(const int fd, const off_t file_offset, void* const buf, const si
 	if (status.err != CU_FILE_SUCCESS)
 	{
 		// GDS not actually usable (driver open succeeded but handle register
-		// failed: no nvidia-fs / GDS device). Silently fall back to mmap+memcpy.
-		void* bufptr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, file_offset);
-		madvise(bufptr, size, MADV_SEQUENTIAL | MADV_WILLNEED);
-		cumemcpy(buf, CCV_TENSOR_GPU_MEMORY, bufptr, CCV_TENSOR_CPU_MEMORY, size);
-		munmap(bufptr, size);
+		// failed: no nvidia-fs / GDS device). Fall back to the block upload path.
+		if (!cufileupload_blocks(fd, file_offset, buf, size))
+		{
+			void* bufptr = mmap(0, size, PROT_READ, MAP_PRIVATE, fd, file_offset);
+			madvise(bufptr, size, MADV_WILLNEED);
+			cumemcpy(buf, CCV_TENSOR_GPU_MEMORY, bufptr, CCV_TENSOR_CPU_MEMORY, size);
+			munmap(bufptr, size);
+		}
+#ifdef __linux__
+		if (getenv("CCV_FADVISE_DONTNEED"))
+			posix_fadvise(fd, file_offset, size, POSIX_FADV_DONTNEED);
+#endif
 		return;
 	}
 	cuFileRead(file_handle, buf, size, file_offset, 0);
@@ -698,6 +882,51 @@ static void _ccv_nnc_vram_hard_init(void)
 		(int)(s_ccv_nnc_vram_cap >> 20), (int)(s_ccv_nnc_vram_total >> 20));
 }
 
+static void* s_ccv_nnc_vram_reserve = 0;
+static size_t s_ccv_nnc_vram_reserve_size = 0;
+static int s_ccv_nnc_vram_reserve_state = 0; // 0 unknown, 1 held, 2 released
+
+// The guard used to abort whenever a tiny allocation could not be served with a 512 MB
+// cushion still free.  That turned a 4 MB cuBLAS workspace growth into a SIGABRT in the
+// middle of the graph (the process then looks hung to the client).  Materialize that
+// cushion instead: keep an emergency block, hand it back to the driver the first time a
+// small allocation would otherwise fail, and never abort for small requests again.
+static void _ccv_nnc_vram_reserve_init(void)
+{
+	if (s_ccv_nnc_vram_reserve_state != 0)
+		return;
+	s_ccv_nnc_vram_reserve_state = 1;
+	const char* const env = getenv("CCV_VRAM_RESERVE_MB");
+	long long mb = env ? atoll(env) : 0;
+	if (mb <= 0)
+		mb = 768;
+	s_ccv_nnc_vram_reserve_size = (size_t)mb * 1024 * 1024;
+	if (cudaMalloc(&s_ccv_nnc_vram_reserve, s_ccv_nnc_vram_reserve_size) != cudaSuccess)
+	{
+		s_ccv_nnc_vram_reserve = 0;
+		s_ccv_nnc_vram_reserve_size = 0;
+		s_ccv_nnc_vram_reserve_state = 2;
+		return;
+	}
+	fprintf(stderr, "[VRAM] emergency reserve held=%ldMB\n", (long)(s_ccv_nnc_vram_reserve_size >> 20));
+}
+
+static int _ccv_nnc_vram_release_reserve(void)
+{
+	if (s_ccv_nnc_vram_reserve_state == 2)
+		return 0;
+	if (s_ccv_nnc_vram_reserve_state == 0)
+		_ccv_nnc_vram_reserve_init();
+	if (!s_ccv_nnc_vram_reserve)
+		return 0;
+	cudaFree(s_ccv_nnc_vram_reserve);
+	s_ccv_nnc_vram_reserve = 0;
+	s_ccv_nnc_vram_reserve_state = 2;
+	fprintf(stderr, "[VRAM] emergency reserve released=%ldMB\n", (long)(s_ccv_nnc_vram_reserve_size >> 20));
+	fflush(stderr);
+	return 1;
+}
+
 static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_bytes, const size_t reclaim_bytes)
 {
 	if (need_bytes == 0)
@@ -705,6 +934,7 @@ static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_b
 	_ccv_nnc_vram_hard_init();
 	if (!s_ccv_nnc_vram_hard)
 		return;
+	_ccv_nnc_vram_reserve_init();
 	size_t free_bytes = 0, total_bytes = 0;
 	if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess)
 		return;
@@ -731,6 +961,18 @@ static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_b
 				(long)(free_bytes >> 20), (long)((free_after - need_bytes) >> 20),
 				(long)(s_ccv_nnc_vram_cap >> 20));
 		return;
+	}
+	// Small requests (cuBLAS workspaces, tiny activations) only need a few MB: give back the
+	// emergency block and let them through instead of killing the graph.
+	if (need_bytes <= (size_t)256 * 1024 * 1024 && _ccv_nnc_vram_release_reserve())
+	{
+		if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && need_bytes + (size_t)64 * 1024 * 1024 <= free_bytes)
+		{
+			fprintf(stderr, "[VRAM] grow site=%s net=%ldMB served by reserve free=%ldMB\n",
+				(site ? site : "?"), (long)(need_bytes >> 20), (long)(free_bytes >> 20));
+			fflush(stderr);
+			return;
+		}
 	}
 	fprintf(stderr, "[VRAM-STOP] site=%s net=%ldMB reclaim=%ldMB used=%ldMB->%ldMB free=%ldMB cap=%ldMB -- refusing to over-commit (WDDM paging would freeze the host)\n",
 		(site ? site : "?"), (long)(need_bytes >> 20), (long)(reclaim_bytes >> 20),

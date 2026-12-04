@@ -21,6 +21,44 @@ enum {
 	CCV_NNC_CMD_CUDNN_CONV_FWD_ALGO_COUNT
 };
 
+
+// ---- conv profiling (CCV_CONV_PROF=1) ----
+// The VAE decoder is a long stack of 3x3 convs and we have no per-layer timing,
+// so every guess about where decode time goes (algorithm, dtype, workspace
+// traffic) is unverifiable.  One line per conv, tagged with the time since the
+// first conv, is enough to bucket calls against the [perf] stage log.
+static int _ccv_nnc_conv_prof_enabled(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+	{
+		const char* const v = getenv("CCV_CONV_PROF");
+		cached = v ? (atoi(v) != 0) : 0;
+	}
+	return cached;
+}
+
+static double _ccv_nnc_conv_prof_now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int _ccv_nnc_conv_prof(const int* const key, const double us, const int algo)
+{
+	if (!_ccv_nnc_conv_prof_enabled())
+		return 0;
+	static double t0 = 0;
+	const double now = _ccv_nnc_conv_prof_now();
+	if (t0 == 0)
+		t0 = now;
+	fprintf(stderr, "[CONV-PROF] t=%.3f out=%dx%dx%d inC=%d k=%dx%d wOut=%dxIn%d odt=%x fmt=%d algo=%d us=%.1f\n",
+		now - t0, key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+		key[8], key[9], algo, us);
+	return 0;
+}
+
 static int _ccv_nnc_conv_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
 	assert(input_size >= 2);
@@ -66,14 +104,129 @@ static int _ccv_nnc_conv_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			break;
 		default: // -1: Using preferences to find a suitable algorithm
 #if CUDNN_VERSION >= 7000
-			int algo_count;
-			cudnnConvolutionFwdAlgoPerf_t perf;
-			CUDNN_ENFORCE(cudnnGetConvolutionForwardAlgorithm_v7(cudnn, a.descriptor, w.descriptor, conv.descriptor, b.descriptor, 1, &algo_count, &perf));
+			// requestedAlgoCount=1 asks cuDNN for its single "best" guess, and on
+			// Turing/NHWC it lands on IMPLICIT_GEMM for the 3x3 stride-1 fp16 convs
+			// that dominate a VAE decoder -- measured 0.4-1.4 TFLOPS, i.e. far below
+			// what the tensor cores can do.  auto8 asks for the full ranked list and
+			// takes the fastest candidate that fits a workspace budget, so we keep
+			// the winograd/precomp kernels without blowing the VRAM guard.
+			static int auto8 = -1;
+			static size_t ws_budget = 0;
+			if (auto8 < 0)
+			{
+				const char* const v = getenv("CCV_CONV_ALGO");
+				auto8 = (v && strcmp(v, "auto8") == 0);
+				const char* const b = getenv("CCV_CONV_WS_MB");
+				ws_budget = (size_t)(b ? atoi(b) : 768) * 1048576;
+			}
+			int algo_count = 0;
+			cudnnConvolutionFwdAlgoPerf_t perf[8];
+			CUDNN_ENFORCE(cudnnGetConvolutionForwardAlgorithm_v7(cudnn, a.descriptor, w.descriptor, conv.descriptor, b.descriptor, auto8 ? 8 : 1, &algo_count, &perf[0]));
 			assert(algo_count > 0);
-			algo = perf.algo;
+			algo = perf[0].algo;
+			if (auto8)
+			{
+				int i;
+				for (i = 0; i < algo_count; i++)
+					if (perf[i].status == CUDNN_STATUS_SUCCESS && perf[i].memory <= ws_budget)
+					{
+						algo = perf[i].algo;
+						break;
+					}
+				static int s_auto_log = 0;
+				if (s_auto_log < 6)
+				{
+					fprintf(stderr, "[CONV-AUTO] cand=%d pick=%d ws=%zu time=%.3f budget=%zu n=%dx%dx%d c=%d\n",
+						algo_count, (int)algo, perf[i < algo_count ? i : 0].memory, perf[i < algo_count ? i : 0].time,
+						ws_budget, outputs[0]->info.dim[2], outputs[0]->info.dim[3], outputs[0]->info.dim[1], inputs[0]->info.dim[1]);
+					++s_auto_log;
+				}
+			}
 #else
 			CUDNN_ENFORCE(cudnnGetConvolutionForwardAlgorithm(cudnn, a.descriptor, w.descriptor, conv.descriptor, b.descriptor, CUDNN_CONVOLUTION_FWD_PREFER_FASTEST, 0, &algo));
 #endif
+	}
+	// SM75 tuning knob: cuDNN s v7 heuristic (requestedAlgoCount=1) returns
+	// IMPLICIT_GEMM for the 3x3 stride-1 fp16 NHWC convs that dominate the qwen
+	// VAE decoder, and that kernel runs at ~0.8 TFLOPS on Turing (1.5% of the
+	// fp16 tensor core peak).  CCV_CONV_ALGO overrides the choice for that exact
+	// shape class so we can A/B the alternatives without touching the rest.
+	{
+		const char* const conv_algo_env = getenv("CCV_CONV_ALGO");
+		static int s_diag = 0;
+		if (getenv("CCV_CONV_DIAG") && s_diag < 4)
+		{
+			fprintf(stderr, "[CONV-DIAG] nd=%d size=%dx%d dil=%dx%d grp=%d stride=%dx%d wdt=%x cmd_algo=%d\n",
+				size_nd, cmd.info.size.dim[0], cmd.info.size.dim[1],
+				cmd.info.convolution.dilation[0], cmd.info.convolution.dilation[1],
+				cmd.info.convolution.groups, hint.stride.dim[0], hint.stride.dim[1],
+				inputs[1]->info.datatype, cmd.algorithm);
+			++s_diag;
+		}
+		// Default: IMPLICIT_PRECOMP_GEMM for every 3x3 stride-1 fp16 conv.  The
+		// cuDNN heuristic picks IMPLICIT_GEMM here, which measured 2252ms per VAE
+		// decode at 512x768; precomp does the same work in 176ms (12.8x) with a
+		// ~5MB workspace, where winograd needs 140MB and only reaches 670ms.
+		if (size_nd == 2 &&
+			cmd.info.size.dim[0] == 3 && cmd.info.size.dim[1] == 3 &&
+			cmd.info.convolution.dilation[0] <= 1 && cmd.info.convolution.dilation[1] <= 1 &&
+			cmd.info.convolution.groups <= 1 &&
+			hint.stride.dim[0] <= 1 && hint.stride.dim[1] <= 1 &&
+			CCV_GET_DATA_TYPE(inputs[1]->info.datatype) == CCV_16F)
+		{
+			int want = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
+			size_t want_ws = 0;
+			if (conv_algo_env && strcmp(conv_algo_env, "none") == 0)
+				want = -1;
+			else if (conv_algo_env && strcmp(conv_algo_env, "winograd") == 0)
+				want = CUDNN_CONVOLUTION_FWD_ALGO_WINOGRAD_NONFUSED;
+			else if (conv_algo_env && strcmp(conv_algo_env, "precomp") == 0)
+				want = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
+			else if (conv_algo_env && strcmp(conv_algo_env, "implicit") == 0)
+				want = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
+			else if (conv_algo_env && strcmp(conv_algo_env, "fft") == 0)
+				want = CUDNN_CONVOLUTION_FWD_ALGO_FFT_TILING;
+			else if (conv_algo_env && strcmp(conv_algo_env, "auto8") == 0)
+			{
+				const char* const wsb = getenv("CCV_CONV_WS_MB");
+				const size_t ws_budget = (size_t)(wsb ? atoi(wsb) : 768) * 1048576;
+				int algo_count = 0;
+				cudnnConvolutionFwdAlgoPerf_t perf[8];
+				CUDNN_ENFORCE(cudnnGetConvolutionForwardAlgorithm_v7(cudnn, a.descriptor, w.descriptor, conv.descriptor, b.descriptor, 8, &algo_count, &perf[0]));
+				int i;
+				for (i = 0; i < algo_count; i++)
+					if (perf[i].status == CUDNN_STATUS_SUCCESS && perf[i].memory <= ws_budget)
+					{
+						want = perf[i].algo;
+						want_ws = perf[i].memory;
+						break;
+					}
+				if (i == algo_count)
+					want = perf[0].algo, want_ws = perf[0].memory;
+				static int s_cand_log = 0;
+				if (s_cand_log < 3)
+				{
+					int j;
+					for (j = 0; j < algo_count; j++)
+						fprintf(stderr, "[CONV-CAND] algo=%d ws=%zu t=%.3f status=%d\n",
+							(int)perf[j].algo, perf[j].memory, perf[j].time, (int)perf[j].status);
+					++s_cand_log;
+				}
+			}
+			if (want >= 0)
+			{
+				algo = (cudnnConvolutionFwdAlgo_t)want;
+				static int s_pin_log = 0;
+				if (s_pin_log < 4)
+				{
+					fprintf(stderr, "[CONV-ALGO] %s algo=%d ws=%zu cmd_algo=%d inC=%d outC=%d h=%d w=%d\n",
+						conv_algo_env ? conv_algo_env : "default", (int)algo, want_ws, cmd.algorithm,
+						inputs[0]->info.dim[1], outputs[0]->info.dim[1],
+						outputs[0]->info.dim[2], outputs[0]->info.dim[3]);
+					++s_pin_log;
+				}
+			}
+		}
 	}
 	ccv_nnc_tensor_prefetch_async(inputs[0], stream_context);
 	ccv_nnc_tensor_prefetch_async(inputs[1], stream_context);
@@ -100,7 +253,36 @@ static int _ccv_nnc_conv_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			workspace = ccv_nnc_stream_context_get_workspace(stream_context, workspace_size, CCV_TENSOR_GPU_MEMORY);
 	}
 	static const float one = 1, zero = 0;
+	const int prof = _ccv_nnc_conv_prof_enabled();
+	cudaEvent_t prof_ev0 = 0, prof_ev1 = 0;
+	if (prof)
+	{
+		cudaEventCreate(&prof_ev0);
+		cudaEventCreate(&prof_ev1);
+		cudaEventRecord(prof_ev0, 0);
+	}
 	CUDNN_ENFORCE(cudnnConvolutionForward(cudnn, &one, a.descriptor, a.data.u8, w.descriptor, weight_data, conv.descriptor, algo, workspace, workspace_size, &zero, b.descriptor, b.data.u8));
+	if (prof)
+	{
+		cudaEventRecord(prof_ev1, 0);
+		cudaEventSynchronize(prof_ev1);
+		float ms = 0;
+		cudaEventElapsedTime(&ms, prof_ev0, prof_ev1);
+		int key[10];
+		key[0] = outputs[0]->info.dim[1];
+		key[1] = outputs[0]->info.dim[2];
+		key[2] = outputs[0]->info.dim[3];
+		key[3] = inputs[0]->info.dim[1];
+		key[4] = cmd.info.size.dim[0];
+		key[5] = cmd.info.size.dim[1];
+		key[6] = inputs[1]->info.dim[0];
+		key[7] = inputs[1]->info.dim[1];
+		key[8] = outputs[0]->info.datatype;
+		key[9] = (int)inputs[0]->info.format;
+		_ccv_nnc_conv_prof(key, (double)ms * 1000.0, (int)algo);
+		cudaEventDestroy(prof_ev0);
+		cudaEventDestroy(prof_ev1);
+	}
 	if (input_size > 2 && inputs[2])
 	{
 		const int w_nd = ccv_nnc_tensor_nd(inputs[1]->info.dim);

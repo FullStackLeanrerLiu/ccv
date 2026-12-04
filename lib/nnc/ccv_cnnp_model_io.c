@@ -1,3 +1,4 @@
+#include <execinfo.h>
 #include "ccv_nnc.h"
 #include "ccv_nnc_easy.h"
 #include "ccv_nnc_internal.h"
@@ -6,6 +7,7 @@
 #include "3rdparty/sqlite3/sqlite3.h"
 #ifdef HAVE_CUDA
 #include "gpu/ccv_nnc_compat.h"
+#include <cuda_runtime.h>
 #endif
 
 #ifdef NDEBUG
@@ -69,8 +71,151 @@ int ccv_cnnp_model_write(const ccv_cnnp_model_t* const model, void* const handle
 // the host.  Zero hits therefore aborts by default (CCV_READ_STRICT=0 to opt out).
 static int s_ccv_nnc_read_ok = 0, s_ccv_nnc_read_miss = 0;
 
+// Unified-memory parameters: the weights stay paged in host RAM and the driver pulls
+// only the pages a command touches into VRAM, so a checkpoint larger than the card can
+// still be resident. This is the "host weight buffer + VRAM window" path.
+static ccv_nnc_tensor_t* _ccv_cnnp_managed_tensor(const ccv_nnc_tensor_param_t info)
+{
+	if (CCV_TENSOR_GET_MEMORY(info.type) != CCV_TENSOR_GPU_MEMORY)
+		return 0;
+	const size_t size = ccv_nnc_tensor_data_size(info);
+	if (size < ((size_t)1 << 20))
+		return 0;
+	void* const ptr = cumallocmanaged(CCV_TENSOR_GET_DEVICE_ID(info.type), size);
+	if (!ptr)
+		return 0;
+	ccv_nnc_tensor_t* const tensor = (ccv_nnc_tensor_t*)ccmalloc(sizeof(ccv_nnc_tensor_t));
+	tensor->dataof = 0;
+	tensor->alias_ref = 0;
+	tensor->sig = 0;
+	tensor->refcount = 1;
+	tensor->info = info;
+	tensor->type = CCV_MATRIX_DENSE | CCV_GET_DATA_TYPE(info.datatype) | CCV_MAPPED_MEM;
+	tensor->data.u8 = (uint8_t*)ptr;
+	const char* const um_mode = getenv("CCV_PARAM_UM");
+	if (um_mode && (atoi(um_mode) == 2 || strcmp(um_mode, "host") == 0))
+		cumemadvisecpuowned(CCV_TENSOR_GET_DEVICE_ID(info.type), ptr, size);
+	return tensor;
+}
+
+// INT8 weight residency: instead of materialising the checkpoint's palette as
+// FP16 (13.2 GB for q8p, more than the 11 GB card), decode it once on the host
+// and re-quantise it into row-wise INT8 (1 byte/element + one scale per row,
+// ~7 GB), so the whole DiT fits in VRAM. The INT8 GEMM binds this payload in place.
+static ccv_nnc_tensor_t* _ccv_cnnp_int8_weight(void* const handle, const char* const name, const ccv_nnc_tensor_io_option_t* const options, const ccv_nnc_tensor_param_t info)
+{
+	if (CCV_TENSOR_GET_MEMORY(info.type) != CCV_TENSOR_GPU_MEMORY)
+		return 0;
+	if (CCV_GET_DATA_TYPE(info.datatype) != CCV_16F)
+		return 0;
+	if (ccv_nnc_tensor_nd(info.dim) != 2)
+		return 0;
+	const ssize_t count = ccv_nnc_tensor_count(info);
+	if (count < ((ssize_t)1 << 22))
+		return 0;
+	const int row_length = info.dim[1];
+	if (row_length <= 0 || count % row_length != 0)
+		return 0;
+	ccv_nnc_tensor_param_t cpu_params = info;
+	cpu_params.type = (info.type & 0xfff00000) | CCV_TENSOR_CPU_MEMORY;
+	ccv_nnc_tensor_t* cpu = 0;
+	if (ccv_nnc_tensor_read(handle, name, options, 0, &cpu_params, &cpu) != CCV_IO_FINAL || !cpu)
+	{
+		if (cpu)
+			ccv_nnc_tensor_free(cpu);
+		return 0;
+	}
+	if (getenv("CCV_PARAM_INT8_LOG"))
+		fprintf(stderr, "[INT8-TRY] %s dim=[%d,%d] count=%zd row=%d\n", name, info.dim[0], info.dim[1], count, row_length);
+	if (getenv("CCV_PARAM_INT8_LOG"))
+		fprintf(stderr, "[INT8-READ] %s cpu_type=%x dt=%x\n", name, cpu->type, cpu->info.datatype);
+	// The checkpoint itself may already decode this tensor to a row-wise 8-bit
+	// payload (the small q8p/QX tensors do). Then there is nothing to re-quantise:
+	// copy the encoded bytes verbatim into a device tensor of the same params, which
+	// is exactly the layout the INT8 GEMM consumes.
+	if (CCV_GET_DATA_TYPE(cpu->info.datatype) == CCV_QX)
+	{
+		ccv_nnc_tensor_param_t g_params = cpu->info;
+		g_params.type = (info.type & 0xfff00000) | CCV_TENSOR_GPU_MEMORY;
+		const size_t g_size = ccv_nnc_tensor_data_size_without_padding(g_params);
+		ccv_nnc_tensor_t* q = ccv_nnc_tensor_new(0, g_params, 0);
+		if (q && g_size > 0)
+		{
+			cudaSetDevice(CCV_TENSOR_GET_DEVICE_ID(g_params.type));
+			if (cudaMemcpy(q->data.u8, cpu->data.u8, g_size, cudaMemcpyHostToDevice) == cudaSuccess)
+			{
+				ccv_nnc_tensor_free(cpu);
+				if (getenv("CCV_PARAM_INT8_LOG"))
+					fprintf(stderr, "[INT8-COPY] %s dt=%x size=%zu\n", name, g_params.datatype, g_size);
+				return q;
+			}
+			cudaGetLastError();
+		}
+		if (q)
+			ccv_nnc_tensor_free(q);
+		ccv_nnc_tensor_free(cpu);
+		return 0;
+	}
+	ccv_nnc_tensor_param_t q_params = ccv_nnc_tensor_8i_rowwise(info);
+	const size_t q_size = ccv_nnc_tensor_data_size_without_padding(q_params);
+	uint8_t* const staging = (uint8_t*)malloc(q_size);
+	if (!staging)
+	{
+		ccv_nnc_tensor_free(cpu);
+		return 0;
+	}
+	if (getenv("CCV_PARAM_INT8_LOG"))
+		fprintf(stderr, "[INT8-QL] %s q=%zu staging=%p\n", name, q_size, (void*)staging);
+	const size_t written = ccv_nnc_quantize_8i_rowwise((const void*)cpu->data.u8, cpu_params.datatype, CCV_TENSOR_CPU_MEMORY, (size_t)count, (size_t)row_length, 0, 0, staging, q_size);
+	ccv_nnc_tensor_free(cpu);
+	if (getenv("CCV_PARAM_INT8_LOG"))
+		fprintf(stderr, "[INT8-QD] %s written=%zu\n", name, written);
+	if (written == 0)
+	{
+		free(staging);
+		return 0;
+	}
+	ccv_nnc_tensor_t* const q = ccv_nnc_tensor_new(0, q_params, 0);
+	if (!q)
+	{
+		free(staging);
+		return 0;
+	}
+	cudaSetDevice(CCV_TENSOR_GET_DEVICE_ID(q_params.type));
+	if (cudaMemcpy(q->data.u8, staging, q_size, cudaMemcpyHostToDevice) != cudaSuccess)
+	{
+		cudaGetLastError();
+		free(staging);
+		ccv_nnc_tensor_free(q);
+		return 0;
+	}
+	free(staging);
+	if (getenv("CCV_PARAM_INT8_LOG"))
+		fprintf(stderr, "[INT8-LOAD] %s rows=%zu qsize=%zu written=%zu\n", name, (size_t)(count / row_length), q_size, written);
+	return q;
+}
+
 static inline int _model_tensor_read(const ccv_cnnp_model_t* const self, void* const handle, const char* const name, const ccv_nnc_tensor_io_option_t* const options, const ccv_nnc_tensor_param_t info, ccv_nnc_tensor_t** const tensor_out)
 {
+#ifdef HAVE_CUDA
+	if (!*tensor_out && getenv("CCV_PARAM_INT8") && atoi(getenv("CCV_PARAM_INT8")) != 0 &&
+		name && strstr(name, "dit"))
+	{
+		ccv_nnc_tensor_t* const q = _ccv_cnnp_int8_weight(handle, name, options, info);
+		if (q)
+		{
+			*tensor_out = q;
+			return CCV_IO_FINAL;
+		}
+	}
+	if (!*tensor_out && getenv("CCV_PARAM_UM") && atoi(getenv("CCV_PARAM_UM")) != 0 &&
+		name && strstr(name, "dit"))
+	{
+		ccv_nnc_tensor_t* const managed = _ccv_cnnp_managed_tensor(info);
+		if (managed)
+			*tensor_out = managed; // Read straight into the managed buffer.
+	}
+#endif
 	if (self->rw.reader)
 		return self->rw.reader(handle, name, options, info, tensor_out);
 	return ccv_nnc_tensor_read(handle, name, options, 0, &info, tensor_out);
@@ -169,6 +314,13 @@ int ccv_cnnp_model_read(void* const handle, const char* const name, const ccv_nn
 	{
 		const char* const strict = getenv("CCV_READ_STRICT");
 		const int strict_on = strict ? (atoi(strict) != 0) : 1;
+		if (name && strcmp(name, "dit") == 0)
+		{
+			void* bt[12];
+			const int frames = backtrace(bt, 12);
+			fprintf(stderr, "[DIT-CALLER] frames=%d\n", frames);
+			backtrace_symbols_fd(bt, frames, 2);
+		}
 		fprintf(stderr, "[READ] done %s: ok=%d miss=%d of %d parameters\n", name ? name : "(null)",
 			s_ccv_nnc_read_ok, s_ccv_nnc_read_miss, parameter_size);
 		if (strict_on && s_ccv_nnc_read_ok == 0 && parameter_size > 0)

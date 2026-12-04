@@ -138,15 +138,25 @@ static __global__ void dequantize_mul_mat_vec_add_bias(const half* __restrict__ 
 // per-output-feature scales (and bias) back to FP16.  Everything else falls
 // back to the regular FP16 decode path.
 
-static int _ccv_nnc_gemm_int8_enabled(void)
+// -1: unset, 0: off, 1: forced on for any palette layout.
+static int _ccv_nnc_gemm_int8_env(void)
 {
-	static int cached = -1;
+	static int cached = -2;
 	if (cached < 0)
 	{
 		const char* const v = getenv("CCV_GEMM_INT8");
-		cached = v ? (atoi(v) != 0) : 0;
+		cached = v ? (atoi(v) != 0) : -1;
 	}
 	return cached;
+}
+
+static int _ccv_nnc_gemm_int8_enabled(void)
+{
+	// On by default: a palette weight that reaches the GEMM as QX is already
+	// INT8 in memory, so expanding it to FP16 first doubles the bytes moved and
+	// halves the tensor-core rate.  The layout guard lives in the gate below --
+	// on its own this only says "the INT8 path is allowed".
+	return _ccv_nnc_gemm_int8_env() != 0;
 }
 
 // 0x900 (CCV_NNC_QX_8I_ROWWISE) weights are already an INT8 matrix plus a per-
@@ -953,7 +963,12 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	// activation by R256 (its own inverse) and feed the stored values straight in.
 	const int w_packed = (w_subtype == CCV_NNC_QX_8I_ROWWISE_X);
 	const int w_h256 = w_packed && ((w->info.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) != 0);
-	const int use_int8_gemm = _ccv_nnc_gemm_int8_enabled() &&
+	// Layout guard: the 128 TOPS CUTLASS s8 entry carries only the B-column-major
+	// (NT, transpose_w != 0) tile iterator.  On an NN weight the INT8 path lands on
+	// the ~45 TOPS DP4A fallback, i.e. slower than the 80 TOPS FP16 GEMM it
+	// replaces, so the default cannot apply there; CCV_GEMM_INT8=1 still forces it.
+	const int int8_layout_ok = (transpose_w != 0) || (_ccv_nnc_gemm_int8_env() > 0);
+	const int use_int8_gemm = _ccv_nnc_gemm_int8_enabled() && int8_layout_ok &&
 		a_datatype == CCV_16F && w_datatype == CCV_16F && b->info.datatype == CCV_16F &&
 		(w_subtype == 0x600 || w_subtype == 0x800 || w_subtype == CCV_NNC_QX_8I_ROWWISE_X ||
 		 // Plain rowwise (0x900) rides the same path: its INT8 payload binds in
@@ -984,7 +999,9 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		else
 		{
 			++s_i8_stats.gate_rej;
-			if (!(a_datatype == CCV_16F && w_datatype == CCV_16F && b->info.datatype == CCV_16F))
+			if (!int8_layout_ok)
+				++s_i8_stats.gate_rej_layout;
+			else if (!(a_datatype == CCV_16F && w_datatype == CCV_16F && b->info.datatype == CCV_16F))
 				++s_i8_stats.gate_rej_types;
 			else if (!(w_subtype == 0x600 || w_subtype == 0x800 || w_subtype == CCV_NNC_QX_8I_ROWWISE_X || w_subtype == CCV_NNC_QX_8I_ROWWISE))
 				++s_i8_stats.gate_rej_subtype;
@@ -1042,12 +1059,11 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 					c_tile_n = b_cols;
 			}
 		}
-		// Output-feature tiling exists only to bound the INT32 accumulator, but the
-		// CUTLASS s8 entry requires the untiled N (its epilogue writes a full row),
-		// so turning CCV_GEMM_INT8_C_TILE_MB on silently demotes every GEMM on this
-		// path from 128 TOPS to the 45 TOPS DP4A fallback.  Say so once.
-		if (c_tile_n != b_cols && getenv("CCV_GEMM_INT8_DIAG"))
-			fprintf(stderr, "[INT8-GEMM] c_tile=%d/%d output tiling disables CUTLASS s8 (DP4A ~45 TOPS instead of ~128)\n", c_tile_n, b_cols);
+		// Output-feature tiling bounds the INT32 accumulator so the 1024x1536 case
+		// (c_i32 = 302 MB) still fits beside 8.4 GB of INT8 weights.  It used to
+		// demote the GEMM to the DP4A fallback; it no longer does, because the
+		// CUTLASS NT entry takes LDC from its arguments and is simply handed the
+		// tile width instead of the full N.
 		const size_t c_count = (size_t)b_rows * (size_t)c_tile_n;
 		// scratch layout: [cublas | a_i8(MK) | w_i8(KN) | c_i32(4MN) | a_scale(2M) | w_scale(2N) | row_max(4M)]
 		// each section is padded to a 4-byte boundary so the int32 buffers stay aligned.
@@ -1199,10 +1215,11 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				const size_t a_off = transpose_w ? (size_t)n0 * (size_t)lda_inc : (size_t)n0;
 				if (!(s_skip_mask & 8))
 				{
-					// CUTLASS s8 tensor-op first (~2.9x over the cuBLAS Igemm/DP4A path).
-					// Only for the untiled, non-transposed-activation case; M < 128 stays
-					// on cuBLAS because a 128-row CTA would be mostly idle there.
-					const int cutlass_ok = (c_tile_n == b_cols) && !transpose_a && (b_rows >= 128) && (_ccv_nnc_gemm_int8_impl() != 0);
+					// CUTLASS s8 tensor-op first (~2.9x over the cuBLAS Igemm/DP4A
+					// path).  The accumulator slice is a narrower problem with the
+					// weight offset a_off and LDC = tn, so tiling is orthogonal.
+					// M < 128 stays on cuBLAS because a 128-row CTA would idle there.
+					const int cutlass_ok = !transpose_a && (b_rows >= 128) && (_ccv_nnc_gemm_int8_impl() != 0);
 					if (cutlass_ok && _ccv_nnc_gemm_i8_cutlass(a_i8, w_i8 + a_off, c_i32, b_rows, tn, a_cols, transpose_w == 0, cutlass_ok, stream))
 					{
 						// CUTLASS s8 tensor-op took it.
@@ -1211,7 +1228,12 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 						++s_i8_stats.cublas_fallback;
 						if (!cutlass_ok)
 							++s_i8_stats.cut_not_eligible;
-						CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, tn, b_rows, a_cols, &one_i32, (const int8_t*)w_i8 + a_off, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, b_rows_inc, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+						// ldc is the tile width, not the full N: c_i32 is a compact
+						// [b_rows, tn] accumulator, so passing b_rows_inc (= b_cols)
+						// strides every row past the buffer and overruns the scratch
+						// by b_rows * (b_cols - tn).  Only reachable when output
+						// tiling is on, which is why it went unnoticed.
+						CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, tn, b_rows, a_cols, &one_i32, (const int8_t*)w_i8 + a_off, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, tn, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 					}
 					_ccv_nnc_gemm_i8_stats_report(_ccv_nnc_gemm_i8_stats_every(), 0);
 				} else
@@ -1240,7 +1262,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				if (!s_diag)
 				{
 					s_diag = 1;
-					fprintf(stderr, "[GEMM-DIAG] INT8 GEMM path enabled (CCV_GEMM_INT8=1)\n");
+					fprintf(stderr, "[GEMM-DIAG] INT8 GEMM path available (default on for NT palette weights; CCV_GEMM_INT8=0 disables, =1 forces every layout)\n");
 					const char* const v = getenv("CCV_GEMM_INT8_DIAG");
 					s_diag_call = v ? (atoi(v) != 0) : 0;
 				}

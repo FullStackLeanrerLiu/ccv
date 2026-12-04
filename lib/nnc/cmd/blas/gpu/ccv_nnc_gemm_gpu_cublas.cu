@@ -175,6 +175,38 @@ static int _ccv_nnc_gemm_int8_row_alias(void)
 	return cached;
 }
 
+// The Turing s8 tensor-op tile iterator needs the contraction dim contiguous:
+// only [N,K] (transpose_w != 0) weights feed it directly.  A [K,N] checkpoint
+// would otherwise demote to the ~45 TOPS DP4A cuBLAS path, i.e. worse than the
+// 80 TOPS FP16 GEMM it replaces, so by default such a weight is decoded once and
+// transposed into [N,K] (see _ccv_nnc_gemm_i8_transpose_nk) and then runs at
+// 128 TOPS like every other palette weight.  =0 keeps the old behaviour (DP4A).
+static int _ccv_nnc_gemm_int8_nn_transpose(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_INT8_NN_TRANSPOSE");
+		cached = v ? (atoi(v) != 0) : 1;
+	}
+	return cached;
+}
+
+// Pad the INT8 activation to 128 rows so the 128-row CTA does not idle on small
+// M (the text encoder GEMMs run M = 77 tokens).  The padded rows are zeroed, the
+// GEMM computes them for free, and the epilogue still writes only the real rows.
+// =0 restores the DP4A demotion for M < 128.
+static int _ccv_nnc_gemm_int8_pad_m(void)
+{
+	static int cached = -1;
+	if (cached < 0)
+	{
+		const char* const v = getenv("CCV_GEMM_INT8_PAD_M");
+		cached = v ? (atoi(v) != 0) : 1;
+	}
+	return cached;
+}
+
 static int _ccv_nnc_gemm_int8_min_tile(void)
 {
 	static int cached = -1;
@@ -409,6 +441,40 @@ static int _ccv_nnc_gemm_int8_min_m(void)
 	return cached;
 }
 
+// [rows, cols] -> [cols, rows] INT8 transpose for the W8A8 path.
+//
+// The palette decoder can only write the checkpoint's physical row-major layout,
+// and the s8 tensor-op B operand needs the contraction dim contiguous, so a [K,N]
+// weight has to be flipped into [N,K] before it can run at 128 TOPS.  The palette
+// payload is read fully coalesced by the decoder; this pass is the only strided
+// part and it runs once per weight (then the decoded cache keeps the result), so
+// an unvectorized 32x32 shared-memory tile is enough: 65 MB per DiT layer moves at
+// roughly L2 bandwidth, ~0.5 ms, versus a per-step DP4A demotion costing ~65 ms.
+static __global__ void _ccv_nnc_gemm_i8_transpose_nk(const int8_t* const __restrict__ src, int8_t* const __restrict__ dst, const int rows, const int cols)
+{
+	__shared__ int8_t tile[32][33];
+	const int x = (int)(blockIdx.x * 32 + threadIdx.x);
+	const int y = (int)(blockIdx.y * 32 + threadIdx.y);
+#pragma unroll
+	for (int j = 0; j < 4; ++j)
+	{
+		const int yj = y + j * 8;
+		if (x < cols && yj < rows)
+			tile[threadIdx.y + j * 8][threadIdx.x] = src[(size_t)yj * (size_t)cols + (size_t)x];
+	}
+	__syncthreads();
+	// Transposed write: dst[cols][rows], so the block's row axis is src's column
+	// axis.  Banking is why the tile carries the 33-byte pad.
+#pragma unroll
+	for (int j = 0; j < 4; ++j)
+	{
+		const int yd = (int)(blockIdx.x * 32 + threadIdx.y + j * 8);
+		const int xd = (int)(blockIdx.y * 32 + threadIdx.x);
+		if (yd < cols && xd < rows)
+			dst[(size_t)yd * (size_t)rows + (size_t)xd] = tile[threadIdx.x][threadIdx.y + j * 8];
+	}
+}
+
 // Pass 1: per-row max |activation| (float bits are monotonically ordered for
 // non-negative floats, so atomicMax on __float_as_int(fabsf(v)) works, init 0).
 static __global__ void _ccv_nnc_gemm_i8_rowmax(const half* const __restrict__ a, const int rows, const int cols, int* const __restrict__ row_max_bits)
@@ -598,9 +664,12 @@ static __global__ void _ccv_nnc_gemm_i8_epilogue_v(const int* const __restrict__
 		cutlass::gemm::GemmShape<8, 8, 16>, \
 		cutlass::epilogue::thread::LinearCombination<int32_t, 1, int32_t, int32_t>, \
 		cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, STAGES>
-// s8 tensor-op on SM75 only has the B-column-major (NT) layout instantiated; the
-// B-row-major (NN) tile iterator has no TensorOpMultiplicandCongruous<8,128>
-// specialization for this arch, so [K,N] weights keep using the cuBLAS path.
+// s8 tensor-op on SM75 only has the B-column-major (NT) layout instantiated: the
+// B-row-major (NN) tile iterator would need an 8-bit ldmatrix.trans, which does
+// not exist before sm80, so [K,N] weights cannot be fed to the tensor core
+// directly.  They are instead transposed once into [N,K] at decode time
+// (CCV_GEMM_INT8_NN_TRANSPOSE, default on) so this single instantiation serves
+// the whole chain at 128 TOPS.
 typedef CCV_CUTLASS_I8_GEMM_T(ColumnMajor, CCV_CUTLASS_I8_STAGES) _ccv_nnc_cutlass_i8_nt_t;
 #endif
 
@@ -642,6 +711,8 @@ typedef struct {
 	long cut_run;			/* declined: run() */
 	long cublas_fallback;		/* cutlass declined, cuBLAS 32I took it */
 	long skipped_by_mask;		/* CCV_GEMM_INT8_SKIP bit 8 */
+	long nn_flip;			/* [K,N] weight transposed into [N,K] before the GEMM */
+	long pad_m;			/* activation zero-padded up to 128 rows */
 } _ccv_nnc_gemm_i8_stats_t;
 
 static _ccv_nnc_gemm_i8_stats_t s_i8_stats;
@@ -666,7 +737,7 @@ static void _ccv_nnc_gemm_i8_stats_report(const int every, const int force)
 	if (!force && (s_i8_stats.calls % every) != 0)
 		return;
 	fprintf(stderr, "[I8-DISPATCH] calls=%ld gate_off=%ld gate_rej=%ld (types=%ld subtype=%ld layout=%ld align=%ld smallm=%ld smalltile=%ld) "
-		"cut_ok=%ld cut_not_eligible=%ld cut_declined=%ld (kmajor=%ld align=%ld canimpl=%ld ws=%ld init=%ld run=%ld) cublas=%ld skip_mask=%ld stages=%d\n",
+		"cut_ok=%ld cut_not_eligible=%ld cut_declined=%ld (kmajor=%ld align=%ld canimpl=%ld ws=%ld init=%ld run=%ld) cublas=%ld skip_mask=%ld nn_flip=%ld pad_m=%ld stages=%d\n",
 		s_i8_stats.calls, s_i8_stats.gate_off, s_i8_stats.gate_rej,
 		s_i8_stats.gate_rej_types, s_i8_stats.gate_rej_subtype, s_i8_stats.gate_rej_layout,
 		s_i8_stats.gate_rej_align, s_i8_stats.gate_rej_smallm, s_i8_stats.gate_rej_smalltile,
@@ -675,6 +746,7 @@ static void _ccv_nnc_gemm_i8_stats_report(const int every, const int force)
 		s_i8_stats.cut_kmajor, s_i8_stats.cut_align, s_i8_stats.cut_canimpl,
 		s_i8_stats.cut_ws, s_i8_stats.cut_init, s_i8_stats.cut_run,
 		s_i8_stats.cublas_fallback, s_i8_stats.skipped_by_mask,
+		s_i8_stats.nn_flip, s_i8_stats.pad_m,
 		(int)CCV_CUTLASS_I8_STAGES);
 	fflush(stderr);
 }
@@ -963,11 +1035,18 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	// activation by R256 (its own inverse) and feed the stored values straight in.
 	const int w_packed = (w_subtype == CCV_NNC_QX_8I_ROWWISE_X);
 	const int w_h256 = w_packed && ((w->info.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) != 0);
-	// Layout guard: the 128 TOPS CUTLASS s8 entry carries only the B-column-major
-	// (NT, transpose_w != 0) tile iterator.  On an NN weight the INT8 path lands on
-	// the ~45 TOPS DP4A fallback, i.e. slower than the 80 TOPS FP16 GEMM it
-	// replaces, so the default cannot apply there; CCV_GEMM_INT8=1 still forces it.
-	const int int8_layout_ok = (transpose_w != 0) || (_ccv_nnc_gemm_int8_env() > 0);
+	// Layout: the 128 TOPS CUTLASS s8 entry carries only the B-column-major (NT,
+	// transpose_w != 0) tile iterator.  A [K,N] (NN) weight is transposed once into
+	// [N,K] right after its decode instead of being demoted to the ~45 TOPS DP4A
+	// path, so the FP16 GEMM stays what it should be here -- a fallback, not a
+	// destination.
+	const int normalize_nn = (transpose_w == 0) && _ccv_nnc_gemm_int8_nn_transpose();
+	// Small-M (text encoder: 77 tokens) would idle a 128-row CTA and get demoted to
+	// DP4A.  Zero-padding the activation to 128 rows buys back the tensor core for a
+	// memset of (128 - M) * K bytes.  Break-even is 128/M = 128/45 = 2.84, i.e.
+	// M >= 45, so only M in [64, 128) is padded -- a 16-row GEMM would lose.
+	const int m_eff = (!transpose_a && b_rows < 128 && b_rows >= 64 && _ccv_nnc_gemm_int8_pad_m()) ? 128 : b_rows;
+	const int int8_layout_ok = (transpose_w != 0) || normalize_nn || (_ccv_nnc_gemm_int8_env() > 0);
 	const int use_int8_gemm = _ccv_nnc_gemm_int8_enabled() && int8_layout_ok &&
 		a_datatype == CCV_16F && w_datatype == CCV_16F && b->info.datatype == CCV_16F &&
 		(w_subtype == 0x600 || w_subtype == 0x800 || w_subtype == CCV_NNC_QX_8I_ROWWISE_X ||
@@ -1040,7 +1119,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	if (use_int8_gemm)
 	{
 		cudaStream_t stream = ccv_nnc_stream_context_get_stream(stream_context);
-		const size_t a_count = (size_t)a_rows * a_cols; // M*K
+		const size_t a_count = (size_t)m_eff * a_cols; // M*K (M zero-padded to 128 when needed)
 		const size_t w_count = (size_t)w_rows * w_cols; // K*N
 		const size_t b_count = (size_t)b_rows * b_cols; // M*N
 		// Tile the output-feature dimension: the INT32 accumulator only has to
@@ -1064,21 +1143,25 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		// demote the GEMM to the DP4A fallback; it no longer does, because the
 		// CUTLASS NT entry takes LDC from its arguments and is simply handed the
 		// tile width instead of the full N.
-		const size_t c_count = (size_t)b_rows * (size_t)c_tile_n;
-		// scratch layout: [cublas | a_i8(MK) | w_i8(KN) | c_i32(4MN) | a_scale(2M) | w_scale(2N) | row_max(4M)]
+		const size_t c_count = (size_t)m_eff * (size_t)c_tile_n;
+		// scratch layout: [cublas | a_i8(MK) | w_i8(KN) | w_i8_nn(NK) | c_i32(4MN) | a_scale(2M) | w_scale(2N) | row_max(4M)]
 		// each section is padded to a 4-byte boundary so the int32 buffers stay aligned.
 		// H256-packed weights need a rotated activation, but the rotation is folded into
 		// the INT8 quantization below, so no rotated FP16 copy is ever materialized.
 		const size_t a_rot_size = 0;
+		// The NN path decodes into one weight-sized buffer and transposes into the
+		// other, so only it needs the second region.
+		const size_t w_nn_size = normalize_nn ? ((w_count + 15) & ~(size_t)15) : 0;
 		size_t scratch_off = cublas_size;
 		const size_t scratch_size = cublas_size +
-			(((a_count + 15) & ~(size_t)15) + 16) + ((w_count + 3) & ~(size_t)3) +
+			(((a_count + 15) & ~(size_t)15) + 16) + ((w_count + 3) & ~(size_t)3) + w_nn_size +
 			((c_count * 4 + 3) & ~(size_t)3) + ((a_rows * sizeof(__half) + 3) & ~(size_t)3) +
 			((w_cols * sizeof(__half) + 3) & ~(size_t)3) + ((a_rows * sizeof(int) + 3) & ~(size_t)3) + a_rot_size;
 		void* const scratch = ccv_nnc_stream_context_get_workspace(stream_context, scratch_size, CCV_TENSOR_GPU_MEMORY);
 		scratch_off = (scratch_off + 15) & ~(size_t)15;
 		int8_t* const a_i8 = (int8_t*)((unsigned char*)scratch + scratch_off); scratch_off += (a_count + 15) & ~(size_t)15;
 		int8_t* const w_i8_scratch = (int8_t*)((unsigned char*)scratch + scratch_off); scratch_off += (w_count + 3) & ~(size_t)3;
+		int8_t* const w_i8_nn_dst = normalize_nn ? (int8_t*)((unsigned char*)scratch + scratch_off) : 0; scratch_off += w_nn_size;
 		int* const c_i32 = (int*)((unsigned char*)scratch + scratch_off); scratch_off += (c_count * 4 + 3) & ~(size_t)3;
 		__half* const a_scale = (__half*)((unsigned char*)scratch + scratch_off); scratch_off += (a_rows * sizeof(__half) + 3) & ~(size_t)3;
 		__half* const w_scale_scratch = (__half*)((unsigned char*)scratch + scratch_off); scratch_off += (w_cols * sizeof(__half) + 3) & ~(size_t)3;
@@ -1108,8 +1191,16 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		// into the pool so no extra copy is needed.
 		const size_t w_row_len = (size_t)w_params.dim[1];
 		const size_t w_scale_rows = transpose_w ? ((w_count + w_row_len - 1) / w_row_len) : w_row_len;
-		int8_t* w_i8 = w_i8_scratch;
+		// w_i8 always ends up holding an [N,K] matrix (K contiguous) except on the
+		// 0x900 in-place bind, which is already [N,K] in the checkpoint.  When the
+		// checkpoint is [K,N] the decoder still writes its physical layout into
+		// w_i8_scratch and the transpose pass lands in w_i8_nn_dst (or the cache
+		// entry, which then keeps the normalized copy).
+		int8_t* w_i8 = normalize_nn ? w_i8_nn_dst : w_i8_scratch;
 		__half* w_scale = w_scale_scratch;
+		// Decode destination: the physical-layout scratch buffer on the NN path,
+		// otherwise straight into the final buffer.
+		int8_t* const w_dec_scratch = normalize_nn ? w_i8_scratch : 0;
 		int cache_hit = 0, cache_reserved = 0;
 		// 0x900 binds in place: the payload is already the INT8 [K, N] matrix and
 		// the checkpoint carries the per-output-feature FP16 scale right after it,
@@ -1147,13 +1238,23 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				cache_reserved = 1;
 			else
 			{
-				w_i8 = w_i8_scratch;
+				w_i8 = normalize_nn ? w_i8_nn_dst : w_i8_scratch;
 				w_scale = w_scale_scratch;
 			}
 		}
 		const int decoded = rowwise_bound ? 0 : ((s_skip_mask & 1 || cache_hit) ? 0 : (w_packed ?
-			ccv_nnc_compat_decode_8i_rowwise_x_int8_colwise(w->data.u8, w_params, w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context) :
-			ccv_nnc_compat_decode_qx_int8_colwise(w->data.u8, w_params, w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context)));
+			ccv_nnc_compat_decode_8i_rowwise_x_int8_colwise(w->data.u8, w_params, w_dec_scratch ? w_dec_scratch : w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context) :
+			ccv_nnc_compat_decode_qx_int8_colwise(w->data.u8, w_params, w_dec_scratch ? w_dec_scratch : w_i8, w_scale, w_params.dim[1], transpose_w != 0, stream_context)));
+		// [K,N] -> [N,K]: the decoder can only write the checkpoint's physical
+		// layout, and the s8 tensor-op B operand needs K contiguous.  Skipped on a
+		// cache hit because the entry already holds the normalized copy.
+		if (normalize_nn && decoded == 0 && !cache_hit && !rowwise_bound && !(s_skip_mask & 1))
+		{
+			const dim3 grid((unsigned)((w_cols + 31) / 32), (unsigned)((((int)a_cols) + 31) / 32));
+			const dim3 block(32, 8);
+			_ccv_nnc_gemm_i8_transpose_nk<<<grid, block, 0, stream>>>(w_dec_scratch, w_i8, a_cols, w_cols);
+			++s_i8_stats.nn_flip;
+		}
 		if (cache_reserved)
 		{
 			if (decoded == 0)
@@ -1163,7 +1264,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 				// the decode refused this layout: drop the reservation
 				--_ccv_nnc_int8_cache_state.n;
 				_ccv_nnc_int8_cache_state.used = _ccv_nnc_int8_cache_state.entries[_ccv_nnc_int8_cache_state.n].off;
-				w_i8 = w_i8_scratch;
+				w_i8 = normalize_nn ? w_i8_nn_dst : w_i8_scratch;
 				w_scale = w_scale_scratch;
 			}
 		}
@@ -1197,6 +1298,13 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 					}
 				}
 			}
+			// Rows [b_rows, m_eff) are the zero-padding that keeps a 128-row CTA busy
+			// on small M; they are computed and then discarded by the epilogue.
+			if (int8_ok && m_eff > b_rows)
+			{
+				CUDA_ENFORCE(cudaMemsetAsync(a_i8 + (size_t)b_rows * (size_t)a_cols, 0, (size_t)(m_eff - b_rows) * (size_t)a_cols, stream));
+				++s_i8_stats.pad_m;
+			}
 			cublasHandle_t cublas = ccv_nnc_stream_context_get_cublas(stream_context);
 			ccv_nnc_stream_context_set_cublas_workspace(cublas, stream_context, cublas_size);
 			static const int one_i32 = 1;
@@ -1210,17 +1318,21 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			for (int n0 = 0; n0 < b_cols; n0 += c_tile_n)
 			{
 				const int tn = (n0 + c_tile_n <= b_cols) ? c_tile_n : (b_cols - n0);
-				// A slice starts n0 output features into the weight matrix; when the
-				// weight is stored transposed the feature index is the outer dim.
-				const size_t a_off = transpose_w ? (size_t)n0 * (size_t)lda_inc : (size_t)n0;
+				// A slice starts n0 output features into the weight matrix.  After the
+				// NN normalization both layouts are [N,K] with K contiguous, so the
+				// feature stride is always K.
+				const int w_nk = (transpose_w != 0) || normalize_nn;
+				const size_t a_off = (size_t)n0 * (size_t)(w_nk ? a_cols : 1);
+				const cublasOperation_t w_op = w_nk ? CUBLAS_OP_T : CUBLAS_OP_N;
+				const int w_ld = w_nk ? a_cols : lda_inc;
 				if (!(s_skip_mask & 8))
 				{
 					// CUTLASS s8 tensor-op first (~2.9x over the cuBLAS Igemm/DP4A
 					// path).  The accumulator slice is a narrower problem with the
 					// weight offset a_off and LDC = tn, so tiling is orthogonal.
-					// M < 128 stays on cuBLAS because a 128-row CTA would idle there.
-					const int cutlass_ok = !transpose_a && (b_rows >= 128) && (_ccv_nnc_gemm_int8_impl() != 0);
-					if (cutlass_ok && _ccv_nnc_gemm_i8_cutlass(a_i8, w_i8 + a_off, c_i32, b_rows, tn, a_cols, transpose_w == 0, cutlass_ok, stream))
+					// M is already padded up to 128 when it would otherwise idle a CTA.
+					const int cutlass_ok = !transpose_a && (m_eff >= 128) && (_ccv_nnc_gemm_int8_impl() != 0);
+					if (cutlass_ok && _ccv_nnc_gemm_i8_cutlass(a_i8, w_i8 + a_off, c_i32, m_eff, tn, a_cols, w_nk ? 0 : 1, cutlass_ok, stream))
 					{
 						// CUTLASS s8 tensor-op took it.
 					} else
@@ -1233,7 +1345,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 						// strides every row past the buffer and overruns the scratch
 						// by b_rows * (b_cols - tn).  Only reachable when output
 						// tiling is on, which is why it went unnoticed.
-						CUBLAS_ENFORCE(cublasGemmEx(cublas, transa, transb, tn, b_rows, a_cols, &one_i32, (const int8_t*)w_i8 + a_off, CUDA_R_8I, lda_inc, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, tn, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+						CUBLAS_ENFORCE(cublasGemmEx(cublas, w_op, transb, tn, b_rows, a_cols, &one_i32, (const int8_t*)w_i8 + a_off, CUDA_R_8I, w_ld, a_i8, CUDA_R_8I, ldb_inc, &zero_i32, c_i32, CUDA_R_32I, tn, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 					}
 					_ccv_nnc_gemm_i8_stats_report(_ccv_nnc_gemm_i8_stats_every(), 0);
 				} else

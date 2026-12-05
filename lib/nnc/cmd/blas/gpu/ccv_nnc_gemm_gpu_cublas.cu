@@ -1176,8 +1176,22 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	// Small-M (text encoder: 77 tokens) would idle a 128-row CTA and get demoted to
 	// DP4A.  Zero-padding the activation to 128 rows buys back the tensor core for a
 	// memset of (128 - M) * K bytes.  Break-even is 128/M = 128/45 = 2.84, i.e.
-	// M >= 45, so only M in [64, 128) is padded -- a 16-row GEMM would lose.
-	const int m_eff = (!transpose_a && b_rows < 128 && b_rows >= 64 && _ccv_nnc_gemm_int8_pad_m()) ? 128 : b_rows;
+	// M >= 45, so only M in [64, 128) is padded to 128 -- a 16-row GEMM would lose.
+	//
+	// The same tile also requires M % 8 == 0, and that used to be a *hard* decline
+	// with no padding at all: a 1024x1536 edit runs M=150 tokens, 150 % 8 == 6, so
+	// every single GEMM in the DiT declined CUTLASS and fell back to cuBLAS DP4A
+	// (45 TOPS instead of 128).  Rounding M up to the next multiple of 8 costs at
+	// most 7 rows of zeros (~5% of a 150-row activation) and keeps the s8 tensor
+	// op in play for every shape that is not already a multiple of 8.
+	int m_eff = b_rows;
+	if (!transpose_a && _ccv_nnc_gemm_int8_pad_m() && b_rows >= 8)
+	{
+		if (b_rows >= 64 && b_rows < 128)
+			m_eff = 128;
+		else if ((b_rows % 8) != 0)
+			m_eff = (b_rows + 7) & ~7;
+	}
 	const int int8_layout_ok = (transpose_w != 0) || normalize_nn || (_ccv_nnc_gemm_int8_env() > 0);
 	const int use_int8_gemm = _ccv_nnc_gemm_int8_enabled() && int8_layout_ok &&
 		a_datatype == CCV_16F && w_datatype == CCV_16F && b->info.datatype == CCV_16F &&

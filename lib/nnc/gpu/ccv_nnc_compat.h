@@ -71,6 +71,15 @@ void ccv_nnc_vram_report(const char* const site, const size_t need_bytes);
 // request would push residency past the cap it prints [VRAM-STOP] and aborts
 // instead of letting WSL2/WDDM page tensors out (which freezes the whole host).
 void ccv_nnc_vram_guard(const char* const site, const size_t need_bytes);
+// Reclaimable residency.  Any cache that holds GPU memory only for speed (the
+// decoded INT8 weight pool, ...) registers here; before the guard refuses an
+// allocation it first asks every hook to give memory back.  A cache that cannot
+// be dropped must never register, and a hook must return the bytes it freed.
+// Hooks may be called from any thread that is about to allocate, at most once
+// per refused attempt, and are expected to synchronize before releasing.
+void ccv_nnc_vram_set_evict_hook(size_t (*fn)(size_t need_bytes));
+// Bytes currently held by the registered hook (0 when nothing is registered).
+CCV_WARN_UNUSED(size_t) ccv_nnc_vram_reclaimable_bytes(void);
 CCV_WARN_UNUSED(ccv_nnc_cuda_device_prop_t) ccv_nnc_gpu_device_props(void);
 CCV_WARN_UNUSED(size_t) ccv_nnc_compat_qx_dense_data_size(const ccv_nnc_tensor_param_t params);
 void ccv_nnc_compat_depalettize(const void* input, const int datatype, const size_t input_length, const int qbits, const int number_in_blocks, void* output, const size_t output_length, ccv_nnc_stream_context_t* const stream_context);

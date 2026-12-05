@@ -891,6 +891,20 @@ static void _ccv_nnc_vram_hard_init(void)
 static void* s_ccv_nnc_vram_reserve = 0;
 static size_t s_ccv_nnc_vram_reserve_size = 0;
 static int s_ccv_nnc_vram_reserve_state = 0; // 0 unknown, 1 held, 2 released
+// Registered by whichever cache can hand GPU memory back on demand.
+static size_t (*s_ccv_nnc_vram_evict_hook)(size_t need_bytes) = 0;
+
+void ccv_nnc_vram_set_evict_hook(size_t (*fn)(size_t need_bytes))
+{
+	s_ccv_nnc_vram_evict_hook = fn;
+	if (fn)
+		_ccv_nnc_vram_hard_init();
+}
+
+size_t ccv_nnc_vram_reclaimable_bytes(void)
+{
+	return s_ccv_nnc_vram_evict_hook ? s_ccv_nnc_vram_evict_hook(0) : 0;
+}
 
 // The guard used to abort whenever a tiny allocation could not be served with a 512 MB
 // cushion still free.  That turned a 4 MB cuBLAS workspace growth into a SIGABRT in the
@@ -967,6 +981,46 @@ static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_b
 				(long)(free_bytes >> 20), (long)((free_after - need_bytes) >> 20),
 				(long)(s_ccv_nnc_vram_cap >> 20));
 		return;
+	}
+	// A few-MB request (cuBLAS workspace, a scale vector, a 1-row tensor) must never
+	// trip the guard: the 512 MB cushion exists to keep big activations away from WDDM
+	// paging, not to reject a 4 MB allocation when the card still has 500 MB free.
+	// Measured on the 11 GB card: used=10752MB free=511MB, need < 1MB -> abort, which
+	// killed the whole graph and looked like a hang to the client.
+	if (need_bytes <= (size_t)64 * 1024 * 1024 && need_bytes + (size_t)32 * 1024 * 1024 <= free_after)
+	{
+		fprintf(stderr, "[VRAM] tight site=%s net=%ldKB free=%ldMB under %ldMB cushion, served\n",
+			(site ? site : "?"), (long)(need_bytes >> 10), (long)(free_after >> 20), (long)(headroom >> 20));
+		fflush(stderr);
+		return;
+	}
+	// Reclaimable caches (the decoded INT8 weight pool) are pure speed: dropping them
+	// costs a re-decode on the next step, while refusing the allocation kills the
+	// request we are in the middle of.  Ask for exactly the hole we are missing.
+	if (s_ccv_nnc_vram_evict_hook)
+	{
+		const size_t want = need_bytes + headroom;
+		const size_t hole = want > free_after ? want - free_after : 0;
+		if (hole > 0)
+		{
+			const size_t got = s_ccv_nnc_vram_evict_hook(hole);
+			if (got > 0)
+			{
+				size_t free2 = 0, total2 = 0;
+				if (cudaMemGetInfo(&free2, &total2) == cudaSuccess)
+				{
+					if (need_bytes + headroom <= free2 + reclaim_bytes ||
+						(need_bytes <= (size_t)64 * 1024 * 1024 && need_bytes + (size_t)32 * 1024 * 1024 <= free2 + reclaim_bytes))
+					{
+						fprintf(stderr, "[VRAM] reclaimed site=%s net=%ldMB evicted=%ldMB free=%ldMB cap=%ldMB\n",
+							(site ? site : "?"), (long)(need_bytes >> 20), (long)(got >> 20),
+							(long)(free2 >> 20), (long)(s_ccv_nnc_vram_cap >> 20));
+						fflush(stderr);
+						return;
+					}
+				}
+			}
+		}
 	}
 	// Small requests (cuBLAS workspaces, tiny activations) only need a few MB: give back the
 	// emergency block and let them through instead of killing the graph.

@@ -282,8 +282,23 @@ static int _ccv_nnc_gemm_int8_cache_mb(void)
 // parameter), which is what lets a step stop re-streaming the palette source.
 // A fixed MB per resolution never matched; sizing from the VRAM that is free when
 // the first weight is decoded does, and a failed cudaMalloc just disables it.
-#define CCV_INT8_CACHE_AUTO_MARGIN_MB 2048
-#define CCV_INT8_CACHE_MAX_POOL_PCT 65
+//
+// The margin is deliberately not "whatever is free": the graph that runs after the
+// first decode still has to allocate its activations, and on a reference-image +
+// shuffle edit those live in *both* copies at once (measured on the 11 GB card:
+// tensor count 1560 -> 3497, residency 11263 MB, free 0 MB).  A pool sized off the
+// free list with a 2 GB margin then squeezed the activation allocator into a
+// [VRAM-STOP].  Two independent brakes:
+//   1. size the pool from free minus a margin that covers one full activation copy,
+//      and never past a fraction of the card (the pool is a cache, not the model);
+//   2. keep it reclaimable -- see _ccv_nnc_int8_cache_evict below, registered with
+//      the residency guard so the pool is the first thing to go, never the request.
+#define CCV_INT8_CACHE_AUTO_MARGIN_MB 3072
+#define CCV_INT8_CACHE_MAX_POOL_PCT 55
+// After the guard has had to evict once, the pool is clearly competing with the
+// graph: re-enter with a much smaller claim instead of repeating the same squeeze.
+#define CCV_INT8_CACHE_EVICT_MARGIN_MB 4096
+#define CCV_INT8_CACHE_EVICT_POOL_PCT 25
 static int _ccv_nnc_gemm_int8_cache_auto(void)
 {
 	static int cached = -1;
@@ -337,6 +352,46 @@ static int _ccv_nnc_int8_cache_lookup(const uintptr_t data, const size_t count, 
 	return 0;
 }
 
+static int _ccv_nnc_int8_cache_evicted = 0;
+
+// Hand the decoded-weight pool back to the driver.  Registered with the residency
+// guard, so this runs only when an allocation the graph actually needs would
+// otherwise be refused: the pool is a speed cache, the activation is the request.
+// need_bytes == 0 is the "what could you free?" query used for accounting and must
+// not disturb residency.
+static size_t _ccv_nnc_int8_cache_evict(size_t need_bytes)
+{
+	if (_ccv_nnc_int8_cache_state.buf == 0)
+		return 0;
+	const size_t held = _ccv_nnc_int8_cache_state.cap;
+	if (need_bytes == 0)
+		return held;
+	// Weight pointers into this buffer may still be referenced by GEMMs queued on
+	// other streams; the guard calls this right before an allocation, so draining is
+	// the only safe order and this path is not on the per-step hot loop.
+	cudaDeviceSynchronize();
+	void* const buf = _ccv_nnc_int8_cache_state.buf;
+	if (cudaFree(buf) != cudaSuccess)
+	{
+		cudaGetLastError();
+		return 0;
+	}
+	_ccv_nnc_int8_cache_state.buf = 0;
+	_ccv_nnc_int8_cache_state.cap = 0;
+	_ccv_nnc_int8_cache_state.used = 0;
+	_ccv_nnc_int8_cache_state.n = 0;
+	// Not "failed": a later decode should get a chance at a smaller pool.  The
+	// eviction count is what keeps that retry from taking the same bite again.
+	_ccv_nnc_int8_cache_state.failed = 0;
+	memset(_ccv_nnc_int8_cache_state.entries, 0, sizeof(_ccv_nnc_int8_cache_state.entries));
+	++_ccv_nnc_int8_cache_evicted;
+	fprintf(stderr, "[I8-EVICT] freed=%ldMB need=%ldMB evictions=%d (pool is reclaimable; next sizing drops to %d%%/%dMB margin)\n",
+		(long)(held >> 20), (long)(need_bytes >> 20), _ccv_nnc_int8_cache_evicted,
+		CCV_INT8_CACHE_EVICT_POOL_PCT, CCV_INT8_CACHE_EVICT_MARGIN_MB);
+	fflush(stderr);
+	return held;
+}
+
 // Reserve space for one decoded weight (INT8 payload + FP16 per-row scale).
 // Returns 1 with the device pointers when the entry fits in the pool.
 static int _ccv_nnc_int8_cache_reserve(const uintptr_t data, const size_t count, const int reserved, const size_t row_len, const int subtype, const int transpose_w, const size_t scale_rows, void** const out_i8, void** const out_scale)
@@ -360,9 +415,11 @@ static int _ccv_nnc_int8_cache_reserve(const uintptr_t data, const size_t count,
 				_ccv_nnc_int8_cache_state.failed = 1;
 				return 0;
 			}
-			const size_t margin = (size_t)CCV_INT8_CACHE_AUTO_MARGIN_MB << 20;
+			const size_t margin = (size_t)(_ccv_nnc_int8_cache_evicted ?
+				(CCV_INT8_CACHE_EVICT_MARGIN_MB + (CCV_INT8_CACHE_EVICT_MARGIN_MB >> 2)) : CCV_INT8_CACHE_AUTO_MARGIN_MB) << 20;
 			cap = (free_mem > margin) ? ((free_mem - margin) & ~((size_t)63 << 20)) : 0;
-			const size_t hard_cap = (total_mem / 100) * CCV_INT8_CACHE_MAX_POOL_PCT;
+			const int pct = _ccv_nnc_int8_cache_evicted ? CCV_INT8_CACHE_EVICT_POOL_PCT : CCV_INT8_CACHE_MAX_POOL_PCT;
+			const size_t hard_cap = (total_mem / 100) * pct;
 			if (cap > hard_cap)
 				cap = hard_cap & ~((size_t)63 << 20);
 			if (cap < ((size_t)256 << 20))
@@ -385,6 +442,9 @@ static int _ccv_nnc_int8_cache_reserve(const uintptr_t data, const size_t count,
 			return 0;
 		}
 		_ccv_nnc_int8_cache_state.cap = cap;
+		// From here on the pool is reclaimable: the residency guard will hand the
+		// whole buffer back before it ever refuses an activation.
+		ccv_nnc_vram_set_evict_hook(_ccv_nnc_int8_cache_evict);
 		if (getenv("CCV_GEMM_INT8_DIAG"))
 			fprintf(stderr, "[INT8-CACHE] pool %zu MB (%s)%s\n", cap >> 20, auto_size ? "auto" : "fixed",
 				_ccv_nnc_gemm_int8_cache_pin() ? ", pinned prefix" : ", generational reset");
@@ -815,11 +875,11 @@ static void _ccv_nnc_gemm_i8_stats_report(const int every, const int force)
 	// Residency of the decoded-weight pool decides how many weight bytes every
 	// step has to re-decode (pin=1 keeps a fixed resident prefix, str= are the
 	// entries that did not fit and stream through scratch on every step).
-	fprintf(stderr, "[I8-RESIDENT] pin=%d pool=%zuMB resident=%zuMB entries=%d/%d hits=%ld streamed=%ld entries_miss=%d\n",
+	fprintf(stderr, "[I8-RESIDENT] pin=%d pool=%zuMB resident=%zuMB entries=%d/%d hits=%ld streamed=%ld entries_miss=%d reclaimable=1 evictions=%d\n",
 		_ccv_nnc_gemm_int8_cache_pin(), _ccv_nnc_int8_cache_state.cap >> 20, _ccv_nnc_int8_cache_state.used >> 20,
 		_ccv_nnc_int8_cache_state.n, (int)CCV_INT8_CACHE_MAX_ENTRIES,
 		_ccv_nnc_int8_cache_state.hits, _ccv_nnc_int8_cache_state.streamed >> 20,
-		_ccv_nnc_int8_cache_state.streamed_entries);
+		_ccv_nnc_int8_cache_state.streamed_entries, _ccv_nnc_int8_cache_evicted);
 	fflush(stderr);
 }
 

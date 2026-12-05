@@ -982,15 +982,16 @@ static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_b
 				(long)(s_ccv_nnc_vram_cap >> 20));
 		return;
 	}
-	// A few-MB request (cuBLAS workspace, a scale vector, a 1-row tensor) must never
-	// trip the guard: the 512 MB cushion exists to keep big activations away from WDDM
-	// paging, not to reject a 4 MB allocation when the card still has 500 MB free.
-	// Measured on the 11 GB card: used=10752MB free=511MB, need < 1MB -> abort, which
-	// killed the whole graph and looked like a hang to the client.
-	if (need_bytes <= (size_t)64 * 1024 * 1024 && need_bytes + (size_t)32 * 1024 * 1024 <= free_after)
+	// A small allocation can never cause WDDM paging by itself, and the callers
+	// already handle a NULL: the workspace path prints [VRAM-FAIL] and retries with
+	// a smaller pool.  Aborting the process is strictly worse -- the client sees a
+	// dead server mid-request instead of one degraded step.  Measured on the 11 GB
+	// card with a reference-image + shuffle edit: used=11263MB free=0MB and a 4 MB
+	// workspace request took the whole process down.
+	if (need_bytes <= (size_t)64 * 1024 * 1024)
 	{
-		fprintf(stderr, "[VRAM] tight site=%s net=%ldKB free=%ldMB under %ldMB cushion, served\n",
-			(site ? site : "?"), (long)(need_bytes >> 10), (long)(free_after >> 20), (long)(headroom >> 20));
+		fprintf(stderr, "[VRAM] tight site=%s net=%ldKB free=%ldMB cap=%ldMB -- small request passed through (a NULL is recoverable, an abort is not)\n",
+			(site ? site : "?"), (long)(need_bytes >> 10), (long)(free_after >> 20), (long)(s_ccv_nnc_vram_cap >> 20));
 		fflush(stderr);
 		return;
 	}
@@ -1009,8 +1010,7 @@ static void _ccv_nnc_vram_guard_impl(const char* const site, const size_t need_b
 				size_t free2 = 0, total2 = 0;
 				if (cudaMemGetInfo(&free2, &total2) == cudaSuccess)
 				{
-					if (need_bytes + headroom <= free2 + reclaim_bytes ||
-						(need_bytes <= (size_t)64 * 1024 * 1024 && need_bytes + (size_t)32 * 1024 * 1024 <= free2 + reclaim_bytes))
+					if (need_bytes + headroom <= free2 + reclaim_bytes)
 					{
 						fprintf(stderr, "[VRAM] reclaimed site=%s net=%ldMB evicted=%ldMB free=%ldMB cap=%ldMB\n",
 							(site ? site : "?"), (long)(need_bytes >> 20), (long)(got >> 20),

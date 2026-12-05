@@ -354,6 +354,14 @@ static int _ccv_nnc_int8_cache_lookup(const uintptr_t data, const size_t count, 
 
 static int _ccv_nnc_int8_cache_evicted = 0;
 
+// Set once the pool has proven it cannot hit in this pipeline; stays set so the
+// next sizing attempt cannot take the same memory back (see _reserve).
+static int _ccv_nnc_int8_cache_zero_hit = 0;
+
+// Streamed entries to observe before concluding the pool has a 0% hit rate: one
+// full model sweep is ~2k entries on Qwen-Image, so 1024 is a half-sweep probe.
+#define CCV_INT8_CACHE_ZERO_HIT_PROBE 1024
+
 // Hand the decoded-weight pool back to the driver.  Registered with the residency
 // guard, so this runs only when an allocation the graph actually needs would
 // otherwise be refused: the pool is a speed cache, the activation is the request.
@@ -398,8 +406,27 @@ static int _ccv_nnc_int8_cache_reserve(const uintptr_t data, const size_t count,
 {
 	const int auto_size = _ccv_nnc_gemm_int8_cache_auto();
 	const int mb = auto_size ? -1 : _ccv_nnc_gemm_int8_cache_mb();
-	if (mb == 0 || _ccv_nnc_int8_cache_state.failed)
+	if (mb == 0 || _ccv_nnc_int8_cache_state.failed || _ccv_nnc_int8_cache_zero_hit)
 		return 0;
+	// Zero-hit self-disable.  The key includes the weight pointer, so a pipeline
+	// that re-marshals weights every step (turbo i4x streams them from host through
+	// a rotating buffer) can never hit the pinned prefix.  Measured on
+	// 1024x1536/8 steps: hits=0, entries=63/1024, streamed=58055, i.e. 1.79 GB of
+	// pool held for a 0% hit rate -- while the reference-image edit was already
+	// sitting at free=0MB.  Probe once after a full sweep's worth of streaming and
+	// hand the pool back.
+	if (_ccv_nnc_int8_cache_state.hits == 0 &&
+		_ccv_nnc_int8_cache_state.streamed_entries >= CCV_INT8_CACHE_ZERO_HIT_PROBE &&
+		_ccv_nnc_int8_cache_state.buf != 0)
+	{
+		_ccv_nnc_int8_cache_zero_hit = 1;
+		const size_t held = _ccv_nnc_int8_cache_state.cap;
+		_ccv_nnc_int8_cache_evict(1);
+		fprintf(stderr, "[I8-EVICT] zero-hit pool disabled: held=%ldMB after %d streamed entries with hits=0 (the key follows the weight pointer, which this pipeline rotates every step)\n",
+			(long)(held >> 20), _ccv_nnc_int8_cache_state.streamed_entries);
+		fflush(stderr);
+		return 0;
+	}
 	const size_t payload = (count + 15) & ~(size_t)15;
 	const size_t scale = ((scale_rows * sizeof(__half)) + 15) & ~(size_t)15;
 	const size_t need = payload + scale;
